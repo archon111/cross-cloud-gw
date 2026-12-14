@@ -1,0 +1,120 @@
+#!/bin/bash
+export LOG_NAME="main"
+source "/opt/cross-cloud-gw/lib/utils"
+TUNNEL="/opt/cross-cloud-gw/lib/tunnel"
+NET="/opt/cross-cloud-gw/lib/net"
+HA="/opt/cross-cloud-gw/lib/ha"
+BIRD="/opt/cross-cloud-gw/lib/bird"
+STATUS="/opt/cross-cloud-gw/lib/status"
+CLEANUP="/opt/cross-cloud-gw/lib/cleanup"
+
+cmd_apply() {
+    load_config
+    read_remote_ips
+    log "Applying configuration (MASTER mode)..."
+
+    cleanup_policy_rules
+    ip route flush table "${TABLE_TRI_FWD:-200}" 2>/dev/null || true
+
+    "$TUNNEL" setup
+    log "Waiting for interfaces to settle..."
+    sleep 0.2
+
+    # 冷启动保护：先让 table 100 有路由，再开代理 ARP 引流。
+    # 热切换时表里已有路由，这个循环 0ms 跳出，不拖慢接管。
+    if bird_is_enabled; then
+        systemctl is-active --quiet bird 2>/dev/null || "$BIRD" setup
+        for ((_i = 1; _i <= 20; _i++)); do
+            ip route show table "$TABLE_ID" 2>/dev/null | grep -q . && break
+            sleep 0.1
+        done
+        if ! ip route show table "$TABLE_ID" 2>/dev/null | grep -q .; then
+            log "WARN: table ${TABLE_ID} still empty after 2s; GARP will be deferred"
+        fi
+    fi
+
+    # 先装代理 ARP + 规则；GARP 由 net 自己按 table 100 是否就绪决定立即发还是推迟
+    "$NET" apply
+
+    if bird_is_enabled; then
+        log "  [BIRD] Rebuilding config (smooth reload if possible)"
+        "$BIRD" setup
+
+        log "  [BIRD] Waiting for BFD to establish (max 3s)..."
+        local bfd_ready=0
+        for _ in {1..3}; do
+            sleep 1
+            local has_up=0
+            for entry in "${REMOTE_GWS[@]}"; do
+                IFS=':' read -r _ _ rtun metric name <<< "$entry"
+                if [[ "$metric" == "100" ]]; then
+                    if timeout 1 birdc show bfd sessions 2>/dev/null | grep -q "$rtun.*Up"; then
+                        has_up=1
+                    fi
+                fi
+            done
+            if [[ $has_up -eq 1 ]]; then
+                log "  [BIRD] Main BFD session is UP."
+                bfd_ready=1
+                break
+            fi
+        done
+
+        if [[ $bfd_ready -eq 0 ]]; then
+            log "WARNING: BFD did not establish within 3s. Proceeding anyway..."
+        fi
+    fi
+
+    log "Verifying route injection..."
+    for ip in "${REMOTE_IPS[@]}"; do
+        local prefix="$ip"
+        [[ "$prefix" != *"/"* ]] && prefix="${ip}/32"
+
+        for entry in "${REMOTE_GWS[@]}"; do
+            IFS=':' read -r _ _ rtun metric name <<< "$entry"
+            local tun_name="${TUNNEL_PREFIX:-gre}${name}"
+
+            if ip link show "$tun_name" 2>/dev/null | grep -q "UP"; then
+                if ! ip route show table "$TABLE_ID" 2>/dev/null | grep -qE "^${prefix} .* dev ${tun_name}"; then
+                    # 只告警不写入：table 100 的唯一写者是 BIRD
+                    log "WARN: route ${prefix} via ${tun_name} (metric ${metric}) missing; left to BIRD"
+                fi
+            fi
+        done
+    done
+
+    # 路由稳定后再补一轮 GARP（未就绪则由 net 继续推迟，守护进程会补发）
+    "$NET" garp
+}
+
+cmd_standby() {
+    load_config
+    log "Standby mode initiating..."
+
+    cleanup_policy_rules
+    ip route flush table "${TABLE_TRI_FWD:-200}" 2>/dev/null || true
+
+    # 备机预建跨云隧道（含 intra），接管时无需重建
+    "$TUNNEL" setup
+
+    if bird_is_enabled; then
+        # 备机同样跑 BIRD/BFD：对端因此有到本侧备机的备用路由，
+        # 主隧道故障时回程不必依赖 intra 二次绕行。
+        log "  [BIRD] Standby: bringing up BIRD (smooth reload)"
+        "$BIRD" setup
+    fi
+
+    "$NET" standby
+}
+
+case "${1:-}" in
+    --setup-ha)         "$HA" setup ;;
+    --setup-bird)       "$BIRD" install && "$BIRD" setup ;;
+    --apply)            cmd_apply ;;
+    --standby)          cmd_standby ;;
+    --cleanup)          "$CLEANUP" ;;
+    -r|--reload-ips)    load_config; "$NET" apply; bird_is_enabled && "$BIRD" setup ;;
+    --check-config)     check_config_compatible ;;
+    -s|--status)        "$STATUS" ;;
+    *) echo "Unknown option: $1"; exit 1 ;;
+esac

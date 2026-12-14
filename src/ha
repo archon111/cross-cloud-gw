@@ -1,0 +1,39 @@
+#!/bin/bash
+LOG_NAME="ha"
+source "$(dirname "$0")/utils"
+setup() {
+    load_config
+    load_ha_config
+    log "Generating keepalived.conf..."
+    mkdir -p "$(dirname "$KEEPALIVED_CONF")"
+    sed -e "s|@HA_ROLE@|${HA_ROLE}|g" \
+        -e "s|@HA_PRIORITY@|${HA_PRIORITY}|g" \
+        -e "s|@HA_VRRP_ID@|${HA_VRRP_ID}|g" \
+        -e "s|@HA_AUTH_PASS@|${HA_AUTH_PASS}|g" \
+        -e "s|@LOCAL_MGMT_IP@|${LOCAL_MGMT_IP}|g" \
+        -e "s|@HA_PEER_MGMT_IP@|${HA_PEER_MGMT_IP}|g" \
+        -e "s|@BINDIR@|${BASE_DIR}/bin|g" \
+        "$KEEPALIVED_TEMPLATE" > "$KEEPALIVED_CONF"
+    chmod 644 "$KEEPALIVED_CONF"
+}
+status() {
+    if systemctl is-active --quiet keepalived 2>/dev/null; then
+        log "Keepalived: running"
+        local role_line
+        role_line=$(journalctl -u keepalived --no-pager --since "1 hour ago" 2>/dev/null | grep -iE "enter(ed|ing) (MASTER|BACKUP|FAULT) state" | tail -1)
+        if [[ -n "$role_line" ]]; then
+            local state
+            state=$(echo "$role_line" | grep -oiE "MASTER|BACKUP|FAULT" | tail -1)
+            log "Role: $state"
+        else
+            log "Role: unknown"
+        fi
+    else
+        log "Keepalived: NOT RUNNING"
+    fi
+}
+case "${1:-}" in
+    setup)    setup ;;
+    status)   status ;;
+    *) echo "Usage: $0 {setup|status}"; exit 1 ;;
+esac

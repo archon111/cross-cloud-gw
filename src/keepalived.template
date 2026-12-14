@@ -1,0 +1,28 @@
+global_defs {
+    script_user root
+    vrrp_garp_master_delay 1
+    vrrp_garp_master_repeat 3
+    vrrp_garp_master_refresh 5
+}
+vrrp_instance VI_GRE {
+    state @HA_ROLE@
+    interface eth0
+    virtual_router_id @HA_VRRP_ID@
+    priority @HA_PRIORITY@
+    advert_int 1
+    # 回切保留（preempt 默认开）；5s 只吸收两台判定时差（MAX_FAIL 3 × 1s），
+    # 硬宕机走 ms_down_timer（≈3.4s），不受此值影响。
+    preempt_delay 5
+    unicast_src_ip @LOCAL_MGMT_IP@
+    unicast_peer { @HA_PEER_MGMT_IP@ }
+    authentication {
+        auth_type PASS
+        auth_pass @HA_AUTH_PASS@
+    }
+    # eth0（CEN）断 = 彻底不可用；eth1（业务口）只降权，避免网卡闪断直接 FAULT
+    track_interface { eth0 weight -200 eth1 weight -100 }
+    track_file { /run/gre-health/healthy weight -100 }
+    notify_master "@BINDIR@/cross-cloud-gw-ha-switch master"
+    notify_backup "@BINDIR@/cross-cloud-gw-ha-switch backup"
+    notify_fault  "@BINDIR@/cross-cloud-gw-ha-switch fault"
+}

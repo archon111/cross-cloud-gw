@@ -1,0 +1,5 @@
+#!/bin/bash
+export LOG_NAME="install-bird"
+source "/opt/cross-cloud-gw/lib/utils"
+load_config 2>/dev/null || true
+/opt/cross-cloud-gw/lib/bird install

@@ -1,0 +1,66 @@
+#!/bin/bash
+LOG_NAME="cleanup"
+source "$(dirname "$0")/utils"
+
+log "Starting complete cleanup process..."
+
+# 1. Stop all related systemd services
+systemctl stop check-gre.service 2>/dev/null || true
+systemctl stop cross-cloud-gw-master.service 2>/dev/null || true
+systemctl stop cross-cloud-gw-backup.service 2>/dev/null || true
+systemctl stop keepalived 2>/dev/null || true
+systemctl stop bird 2>/dev/null || true
+
+# Kill any lingering health check processes
+pkill -f "check_gre_loop" 2>/dev/null || true
+
+# 2. Cleanup BIRD configs and kernel tables
+if command -v birdc >/dev/null 2>&1; then
+    birdc configure >/dev/null 2>&1 || true
+fi
+rm -f /etc/bird/bird.conf 2>/dev/null || true
+rm -f /etc/bird/routes.conf 2>/dev/null || true
+
+# 3. Cleanup Keepalived config
+rm -f /etc/keepalived/keepalived.conf 2>/dev/null || true
+
+# 4. Cleanup GRE tunnels (Force delete all matching TUNNEL_PREFIX)
+# Read config to get TUNNEL_PREFIX if exists, else default to 'gre'
+if [[ -f "$CONFIG_FILE" ]]; then
+    # shellcheck source=/dev/null
+    source "$CONFIG_FILE" 2>/dev/null || true
+fi
+PREFIX="${TUNNEL_PREFIX:-gre}"
+
+# Delete any interface starting with the prefix
+for tun in $(ip link show 2>/dev/null | awk -F': ' '/'"$PREFIX"'/ {print $2}' | cut -d'@' -f1); do
+    ip tunnel del "$tun" 2>/dev/null || ip link del "$tun" 2>/dev/null || true
+done
+ip tunnel del gre0 2>/dev/null || true
+
+# 5. Cleanup Routing Tables and Rules
+T_ID="${TABLE_ID:-100}"
+ip route flush table "$T_ID" 2>/dev/null || true
+# Clean up routing table definition in rt_tables
+if [[ -f /etc/iproute2/rt_tables ]]; then
+    sed -i "/^\s*${T_ID}\s\+/d" /etc/iproute2/rt_tables 2>/dev/null || true
+fi
+
+# Cleanup policy rules (pref 1000 to 1099)
+for pref in $(seq 1000 1099); do
+    while ip rule show 2>/dev/null | grep -qE "^${pref}:"; do
+        ip rule del pref "$pref" 2>/dev/null || break
+    done
+done
+
+# 6. Cleanup Proxy ARP and iptables
+ip neigh flush proxy 2>/dev/null || true
+while iptables -t filter -D FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done
+while iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+while iptables -t mangle -D OUTPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+
+# 7. Cleanup runtime directories
+rm -rf /run/gre-health 2>/dev/null || true
+
+systemctl daemon-reload >/dev/null 2>&1 || true
+log "Cleanup completed."

@@ -1,0 +1,184 @@
+#!/bin/bash
+LOG_NAME="status"
+source "$(dirname "$0")/utils"
+
+load_config
+read_remote_ips
+
+# 1. Peer Information
+if [[ -n "${HA_PEER_MGMT_IP:-}" ]]; then
+    echo "Peer ($HA_PEER_MGMT_IP):"
+    ping -c 1 -W 1 "$HA_PEER_MGMT_IP" >/dev/null 2>&1 && echo "  Reachability: reachable" || echo "  Reachability: UNREACHABLE"
+    echo "  Peer role:    (SSH unavailable)"
+    echo ""
+fi
+
+# 2. Tunnels & Peer Reachability
+echo "--- Tunnels ---"
+printf "  %-12s %-10s %-15s %-15s %-15s %-8s %-6s %-10s %-10s\n" "Tunnel" "Peer" "Peer-Mgmt" "Peer-Tunnel" "Local-Tunnel" "Metric" "State" "RX" "TX"
+active_tun=""
+for entry in "${REMOTE_GWS[@]}"; do
+    parse_remote_entry "$entry"
+    tun_name="${TUNNEL_PREFIX:-gre}${GW_NAME}"
+    state="down"
+    ip link show "$tun_name" 2>/dev/null | grep -q "UP" && state="up"
+    
+    rx="0" tx="0"
+    if [[ -d "/sys/class/net/$tun_name/statistics" ]]; then
+        rx=$(cat /sys/class/net/$tun_name/statistics/rx_bytes 2>/dev/null || echo 0)
+        tx=$(cat /sys/class/net/$tun_name/statistics/tx_bytes 2>/dev/null || echo 0)
+        rx=$(numfmt --to=iec --suffix=B "$rx" 2>/dev/null || echo "${rx}B")
+        tx=$(numfmt --to=iec --suffix=B "$tx" 2>/dev/null || echo "${tx}B")
+    fi
+    
+    mark=" "
+    if [[ "$state" == "up" ]] && [[ -z "$active_tun" ]]; then
+        mark="*"
+        active_tun="$tun_name"
+    fi
+    
+    printf "  %s %-12s %-10s %-15s %-15s %-15s %-8s %-6s %-10s %-10s\n" "$mark" "$tun_name" "$GW_NAME" "$REMOTE_MGMT" "$REMOTE_TUN_IP" "$LOCAL_TUN_IP" "$METRIC" "$state" "$rx" "$tx"
+done
+[[ -n "$active_tun" ]] && echo -e "\n  * = active tunnel: $active_tun"
+
+echo -e "\n  Peer reachability:"
+for entry in "${REMOTE_GWS[@]}"; do
+    parse_remote_entry "$entry"
+    mgmt_state="UNREACHABLE" tun_state="down"
+    ping -c 1 -W 1 "$REMOTE_MGMT" >/dev/null 2>&1 && mgmt_state="reachable"
+    tun_name="${TUNNEL_PREFIX:-gre}${GW_NAME}"
+    ping -c 1 -W 1 "$REMOTE_TUN_IP" >/dev/null 2>&1 && tun_state="up"
+    printf "    %-10s mgmt=%-12s tunnel=%s\n" "$GW_NAME" "$mgmt_state" "$tun_state"
+done
+echo ""
+
+# 3. Routing Table
+echo "--- Routing Table $TABLE_ID ---"
+ip route show table "$TABLE_ID" 2>/dev/null | sed 's/^/  /' || echo "  (empty)"
+echo ""
+
+
+# 3.5 Intranet Fallback (三角绕行兜底)
+echo "--- Intranet Fallback ---"
+if [[ -n "${INTRA_TUN_NAME:-}" ]] && ip link show "${INTRA_TUN_NAME:-gre-intra}" >/dev/null 2>&1; then
+    tun_state=$(ip link show "${INTRA_TUN_NAME:-gre-intra}" | grep -q "UP" && echo "UP" || echo "DOWN")
+    echo "  Interface: ${INTRA_TUN_NAME:-gre-intra} is $tun_state"
+    ip -br a show "${INTRA_TUN_NAME:-gre-intra}" 2>/dev/null | sed 's/^/    /'
+else
+    echo "  Interface: ${INTRA_TUN_NAME:-gre-intra} is NOT CONFIGURED or MISSING"
+fi
+
+echo "  Rules (pref ${PREF_TRIANGULAR:-2000}):"
+ip rule show 2>/dev/null | grep -E "^${PREF_TRIANGULAR:-2000}:" | sed 's/^/    /' || echo "    (none)"
+
+echo "  Table ${TABLE_TRI_FWD:-200} routes:"
+ip route show table "${TABLE_TRI_FWD:-200}" 2>/dev/null | sed 's/^/    /' || echo "    (empty)"
+echo ""
+
+
+# 4. Keepalived Status
+echo "--- Keepalived ---"
+if systemctl is-active --quiet keepalived 2>/dev/null; then
+    echo "  Service: running"
+    role_line=$(journalctl -u keepalived --no-pager --since "1 hour ago" 2>/dev/null | grep -iE "enter(ed|ing) (MASTER|BACKUP|FAULT) state" | tail -1)
+    if [[ -n "$role_line" ]]; then
+        state=$(echo "$role_line" | grep -oiE "MASTER|BACKUP|FAULT" | tail -1)
+        echo "  Role:    $state"
+    else
+        echo "  Role:    unknown (no recent log)"
+    fi
+else
+    echo "  Service: NOT RUNNING"
+fi
+echo ""
+
+# 5. BIRD Status
+echo "--- BIRD ---"
+if bird_is_available; then
+    echo "  Service: running"
+    bird_ver=$(bird --version 2>&1 | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+    echo "  Version: ${bird_ver:-unknown}"
+    if bird_is_enabled; then
+        echo "  Status:  enabled"
+        bfd_out=$(birdc show bfd sessions 2>/dev/null | grep -vE "^(bfd1:|BIRD .* ready\.|IP address|$)")
+        if [[ -n "$bfd_out" ]]; then
+            echo "  BFD sessions:"
+            echo "$bfd_out" | while read -r line; do echo "    $line"; done
+        else
+            echo "  BFD sessions: (none or not available)"
+        fi
+    else
+        echo "  Status:  disabled in config"
+    fi
+else
+    echo "  Service: NOT INSTALLED / NOT RUNNING"
+fi
+echo ""
+
+# 6. Health Status
+echo "--- Health ---"
+if [[ -f "/run/gre-health/healthy" ]]; then
+    echo "  /run/gre-health/healthy: exists"
+else
+    echo "  /run/gre-health/healthy: MISSING"
+fi
+gre_svc=$(systemctl is-active check-gre.service 2>/dev/null)
+echo "  check-gre.service: $gre_svc"
+echo ""
+
+# 7. Policy Rules
+echo "--- Policy Rules ---"
+# 修改匹配逻辑：直接匹配 lookup 表号，或者匹配 10xx 范围，确保所有业务策略都显示
+ip rule show 2>/dev/null | grep "lookup $TABLE_ID" | sed 's/^/  /' || echo "  (empty)"
+echo ""
+
+
+# 8. MSS Clamping
+echo "--- MSS Clamping ---"
+mss_count=$(iptables -t mangle -S 2>/dev/null | grep -c "TCPMSS")
+echo "  TCPMSS rules: $mss_count"
+echo ""
+
+# 9. Conntrack Entries
+echo "--- conntrack entries ---"
+total_ct=0
+for ip in "${REMOTE_IPS[@]}"; do
+    count=$(grep "$ip" /proc/net/nf_conntrack 2>/dev/null | wc -l)
+    printf "  %-15s : %s entries\n" "$ip" "$count"
+    total_ct=$((total_ct + count))
+done
+echo "  Total: $total_ct"
+echo ""
+
+# 10. Table Usage
+echo "--- Table usage ---"
+rt_count=$(wc -l < /proc/net/route 2>/dev/null || echo 0)
+rt_max=$(sysctl -n net.ipv4.route.max_size 2>/dev/null || echo "65536")
+echo "  count: $rt_count"
+echo "  max:   $rt_max"
+echo ""
+
+# 11. 引流与围栏状态（3.5.0）
+echo "--- Steering & guard (3.5.0) ---"
+echo "  proxy_arp(${BUSINESS_IF:-eth1}) : $(cat /proc/sys/net/ipv4/conf/${BUSINESS_IF:-eth1}/proxy_arp 2>/dev/null || echo '-')"
+echo "  proxy entries        : $(ip neigh show proxy dev "${BUSINESS_IF:-eth1}" 2>/dev/null | wc -l)"
+echo "  pref 2000 (BACKUP)   : $(ip rule show 2>/dev/null | grep -c '^2000:')"
+echo "  pref 2005 (BACKUP)   : $(ip rule show 2>/dev/null | grep -c '^2005:')"
+echo "  table 200 default    : $(ip route show table "${TABLE_TRI_FWD:-200}" 2>/dev/null | head -1 || echo '(empty)')"
+echo "  garp.last            : $(cat /run/gre-health/garp.last 2>/dev/null || echo '-')"
+echo ""
+
+# 12. 跨云隧道 vs BFD（每条一行）
+echo "--- Tunnels vs BFD ---"
+for entry in "${REMOTE_GWS[@]}"; do
+    IFS=':' read -r mgmt _ rtun metric name <<< "$entry"
+    tun_name="${TUNNEL_PREFIX:-gre}${name}"
+    tstate="down"; ip link show "$tun_name" >/dev/null 2>&1 && tstate="up"
+    bstate="-"
+    if bird_is_available; then
+        bstate=$(birdc show bfd sessions 2>/dev/null | awk -v ip="$rtun" '$1==ip{print $3}' | head -1)
+        bstate=${bstate:--}
+    fi
+    printf "  %-12s link=%-4s bfd=%-5s metric=%-4s peer_eth0=%s\n" "$tun_name" "$tstate" "$bstate" "$metric" "$mgmt"
+done
+echo "  peer_eth1(same side): ${PEER_ETH1_IP:-unset}"

@@ -1,0 +1,15 @@
+[Unit]
+Description=Cross-Cloud GW BACKUP state
+Wants=network-online.target local-fs.target
+After=network-online.target local-fs.target
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/test -x /opt/cross-cloud-gw/bin/cross-cloud-gw
+ExecStart=/opt/cross-cloud-gw/bin/cross-cloud-gw --standby
+RemainAfterExit=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

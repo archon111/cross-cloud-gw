@@ -1,0 +1,19 @@
+#!/bin/bash
+export LOG_NAME="ha-switch"
+source "/opt/cross-cloud-gw/lib/utils"
+case "${1:-}" in
+    master)
+        systemctl stop "$BACKUP_SERVICE" 2>/dev/null || true
+        systemctl stop "$MASTER_SERVICE" 2>/dev/null || true
+        systemctl start "$MASTER_SERVICE"
+        ;;
+    backup|fault)
+        systemctl stop "$MASTER_SERVICE" 2>/dev/null || true
+        systemctl stop "$BACKUP_SERVICE" 2>/dev/null || true
+        systemctl start "$BACKUP_SERVICE"
+        ;;
+    *)
+        log "Usage: $0 {master|backup|fault}"
+        exit 1
+        ;;
+esac

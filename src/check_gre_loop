@@ -1,0 +1,166 @@
+#!/bin/bash
+export LOG_NAME="health"
+source "/opt/cross-cloud-gw/lib/utils"
+
+STATUS_FILE="/run/gre-health/healthy"
+PENDING_FILE="/run/gre-health/garp.pending"
+CHECK_INTERVAL="${CHECK_INTERVAL:-1}"
+MAX_FAIL=3
+STUCK_MAX=3
+WARMUP="${HEALTH_STABLE_SEC:-3}"
+PING_TIMEOUT="${PING_TIMEOUT:-1}"
+
+load_config
+read_remote_ips
+if [[ ${#REMOTE_GWS[@]} -eq 0 ]]; then log "ERROR: REMOTE_GWS empty"; exit 1; fi
+mkdir -p "$(dirname "$STATUS_FILE")"
+USE_BIRD=0
+[[ "${BIRD_ENABLED:-no}" == "yes" ]] && command -v birdc >/dev/null 2>&1 && USE_BIRD=1
+
+is_master() { systemctl is-active --quiet "$MASTER_SERVICE" 2>/dev/null; }
+
+# 开机预热窗：/proc/uptime 单调时钟，避免 NTP 校时导致窗口跳变
+START_UPTIME=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+START_UPTIME=${START_UPTIME:-0}
+
+FAIL_COUNT=0
+STUCK_COUNT=0
+LAST_HEAL_TIME=0
+PING_RR=0
+
+while true; do
+    up_now=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+    up_now=${up_now:-0}
+    if [[ $((up_now - START_UPTIME)) -lt ${WARMUP:-3} ]]; then
+        # 预热窗内不做判定：BIRD 尚未装表，判定必然失败（开机必掉一次权重）
+        [[ -f "$STATUS_FILE" ]] || touch "$STATUS_FILE"
+        sleep "$CHECK_INTERVAL"
+        continue
+    fi
+
+    any_bfd_up=0
+    ping_any_down=0
+    routes_ok=0
+
+    # route_ok：remote_ips.conf 里每个前缀都必须在 table 100 里出现（BIRD 只导 best，一条/前缀）
+    if [[ ${#REMOTE_IPS[@]} -gt 0 ]]; then
+        tbl_dump=$(ip route show table "$TABLE_ID" 2>/dev/null)
+        miss=0
+        for p in "${REMOTE_IPS[@]}"; do
+            [[ "$tbl_dump" == *"${p%%/*}/32"* ]] || miss=1
+        done
+        [[ $miss -eq 0 ]] && routes_ok=1
+    fi
+
+    if [[ $USE_BIRD -eq 1 ]]; then
+        bfd_out=$(timeout 2 birdc show bfd sessions 2>/dev/null)
+        bfd_down_list=()
+        for entry in "${REMOTE_GWS[@]}"; do
+            IFS=':' read -r _ _ rtun _ _ <<< "$entry"
+            # any_bfd_up：本机 2 条跨云 BFD 至少 1 条 Up（严格按 BFD，不用 ping 顶替）
+            if echo "$bfd_out" | awk '{print $1, $3}' | grep -qx "$rtun Up"; then
+                any_bfd_up=1
+            else
+                bfd_down_list+=("$rtun")
+            fi
+        done
+
+        # BFD 卡死探测：只在存在 BFD Down 的隧道时做，且每轮最多 1 次 ping（轮询下标）
+        if [[ ${#bfd_down_list[@]} -gt 0 ]]; then
+            rr=$(( PING_RR % ${#bfd_down_list[@]} ))
+            PING_RR=$(( PING_RR + 1 ))
+            if ping -c 1 -W "$PING_TIMEOUT" "${bfd_down_list[$rr]}" >/dev/null 2>&1; then
+                ping_any_down=1
+            fi
+        fi
+
+        # 全部 BFD Down 但 ICMP 可达 = 会话卡死；此时重启 BIRD 无副作用（本来也没路）
+        if [[ $any_bfd_up -eq 0 && $ping_any_down -eq 1 ]]; then
+            STUCK_COUNT=$((STUCK_COUNT + 1))
+            log "WARN: tunnel ping is UP, but all BFD are DOWN. ($STUCK_COUNT/$STUCK_MAX)"
+            if [[ $STUCK_COUNT -ge $STUCK_MAX ]]; then
+                current_time=$(date +%s)
+                time_diff=$((current_time - LAST_HEAL_TIME))
+                if [[ $time_diff -gt 15 ]]; then
+                    log "CRITICAL: BFD stuck confirmed. Forcing HARD restart..."
+                    LAST_HEAL_TIME=$current_time
+                    systemctl stop bird 2>/dev/null || true
+                    sleep 1
+                    pkill -9 -f "/usr/sbin/bird" 2>/dev/null || true
+                    rm -f /run/bird/bird.ctl 2>/dev/null || true
+                    systemctl start bird 2>/dev/null || true
+                    sleep 2
+                fi
+                STUCK_COUNT=0
+            fi
+        else
+            STUCK_COUNT=0
+        fi
+    else
+        # 非 BIRD 模式：隧道存在 + 对端隧道地址可达；静态路由由 tunnel setup 维护
+        for entry in "${REMOTE_GWS[@]}"; do
+            IFS=':' read -r _ _ rtun _ name <<< "$entry"
+            tun_name="${TUNNEL_PREFIX:-gre}${name}"
+            if ip link show "$tun_name" >/dev/null 2>&1 && ping -c 1 -W "$PING_TIMEOUT" "$rtun" >/dev/null 2>&1; then
+                any_bfd_up=1
+            fi
+        done
+        routes_ok=1
+    fi
+
+    if [[ $any_bfd_up -eq 1 && $routes_ok -eq 1 ]]; then
+        FAIL_COUNT=0
+        touch "$STATUS_FILE"
+
+        # 冷启动时 GARP 被推迟过：路由一就绪就补发（仅 MASTER 需要引流）
+        if is_master && [[ -f "$PENDING_FILE" ]]; then
+            rm -f "$PENDING_FILE" 2>/dev/null || true
+            log "NOTICE: routes ready; sending deferred GARP"
+            /opt/cross-cloud-gw/lib/net garp >/dev/null 2>&1 || true
+        fi
+    else
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+        if [[ $FAIL_COUNT -ge $MAX_FAIL ]]; then
+            if [[ -f "$STATUS_FILE" ]]; then
+                rm -f "$STATUS_FILE"
+                log "CRITICAL: health failed for >${MAX_FAIL}s (bfd_up=$any_bfd_up route_ok=$routes_ok). Health file removed."
+            fi
+            # 只在「BIRD 不响应」或「有 BFD Up 但表不完整」时硬重启；
+            # 全部 BFD Down 时表为空属正常，不能空转重启。
+            heal=0
+            if [[ $USE_BIRD -eq 1 ]]; then
+                timeout 2 birdc show status >/dev/null 2>&1 || heal=1
+                [[ $any_bfd_up -eq 1 && $routes_ok -eq 0 ]] && heal=1
+            fi
+            if [[ $heal -eq 1 ]]; then
+                log "  [BIRD] routes incomplete for >${MAX_FAIL}s. Performing HARD reset..."
+                systemctl stop bird 2>/dev/null || true
+                sleep 1
+                ip route flush table "$TABLE_ID" 2>/dev/null || true
+                pkill -9 -f "/usr/sbin/bird" 2>/dev/null || true
+                rm -f /run/bird/bird.ctl 2>/dev/null || true
+                systemctl start bird 2>/dev/null || true
+                FAIL_COUNT=0
+                sleep 3
+            fi
+        fi
+    fi
+
+    # 备机自愈：backup 单元因缺 intra 失败后，intra 恢复则重启一次（60s 限频）
+    if ! is_master && systemctl is-failed --quiet "$BACKUP_SERVICE" 2>/dev/null \
+       && ip link show "${INTRA_TUN_NAME:-gre-intra}" >/dev/null 2>&1; then
+        now=$(date +%s)
+        last=$(cat /run/gre-health/last-standby-retry 2>/dev/null || echo 0)
+        if [[ $((now - ${last:-0})) -ge 60 ]]; then
+            mkdir -p /run/gre-health
+            echo "$now" > /run/gre-health/last-standby-retry
+            log "NOTICE: intra recovered; restarting $BACKUP_SERVICE"
+            systemctl restart "$BACKUP_SERVICE" 2>/dev/null || true
+        fi
+    fi
+
+    if [[ $USE_BIRD -eq 0 ]] && is_master; then
+        /opt/cross-cloud-gw/lib/tunnel update-routes >/dev/null 2>&1 || true
+    fi
+    sleep "$CHECK_INTERVAL"
+done

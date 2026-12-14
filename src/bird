@@ -1,0 +1,86 @@
+#!/bin/bash
+LOG_NAME="bird"
+source "$(dirname "$0")/utils"
+
+install_bird() {
+    load_config 2>/dev/null || true
+    if command -v bird >/dev/null 2>&1; then
+        ensure_bird_service
+        return 0
+    fi
+    if yum install -y bird >/dev/null 2>&1; then
+        ensure_bird_service
+        return 0
+    fi
+    # 源码编译逻辑略...
+}
+
+ensure_bird_service() {
+    cat > /etc/systemd/system/bird.service <<'EOB'
+[Unit]
+Description=BIRD Internet Routing Daemon
+After=network.target
+[Service]
+Type=simple
+ExecStart=/usr/sbin/bird -f -s /run/bird/bird.ctl -c /etc/bird/bird.conf
+ExecReload=/usr/sbin/birdc configure
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target
+EOB
+    mkdir -p /run/bird /etc/bird
+    systemctl daemon-reload
+    systemctl enable bird >/dev/null 2>&1 || true
+}
+
+setup() {
+    load_config
+    read_remote_ips
+    log "Generating BIRD routes.conf..."
+    mkdir -p /etc/bird
+    : > "$BIRD_ROUTES"
+    
+    for ip in "${REMOTE_IPS[@]}"; do
+        for entry in "${REMOTE_GWS[@]}"; do
+            IFS=':' read -r _ _ rtun metric _ <<< "$entry"
+            echo "route ${ip}/32 via ${rtun} bfd { krt_metric = ${metric}; preference = ${metric}; };" >> "$BIRD_ROUTES"
+        done
+    done
+    
+    sed "s|@TABLE_ID@|${TABLE_ID}|g" "$BIRD_TEMPLATE" > "$BIRD_CONF"
+
+    # 优先平滑重载：configure 会重新解析 include 的 routes.conf，
+    # 不掉 BFD 会话、不中断转发；只有 birdc 不可用才硬重启。
+    if systemctl is-active --quiet bird 2>/dev/null && \
+       timeout 5 birdc configure >/dev/null 2>&1; then
+        log "BIRD configuration reloaded (birdc configure)."
+        return 0
+    fi
+
+    log "Hard resetting BIRD to apply configuration..."
+    systemctl stop bird 2>/dev/null || true
+    sleep 1
+    # 精准强杀，绝不误伤同名脚本
+    pkill -9 -f "/usr/sbin/bird" 2>/dev/null || true
+    rm -f /run/bird/bird.ctl 2>/dev/null || true
+    systemctl start bird 2>/dev/null || true
+}
+
+cleanup() {
+    if bird_is_available; then
+        log "Cleaning up BIRD routes and config..."
+        if [[ -f "$BIRD_ROUTES" ]]; then
+            : > "$BIRD_ROUTES" 2>/dev/null || true
+        fi
+        systemctl stop bird 2>/dev/null || true
+        pkill -9 -f "/usr/sbin/bird" 2>/dev/null || true
+        rm -f /run/bird/bird.ctl 2>/dev/null || true
+    fi
+}
+
+case "${1:-}" in
+    install)    install_bird ;;
+    setup)      setup ;;
+    cleanup)    cleanup ;;
+    *) echo "Usage: $0 {install|setup|cleanup}"; exit 1 ;;
+esac

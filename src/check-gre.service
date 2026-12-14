@@ -1,0 +1,19 @@
+[Unit]
+Description=GRE Tunnel Health Check
+Wants=network-online.target local-fs.target
+After=network-online.target local-fs.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/opt/cross-cloud-gw/bin/check_gre_loop
+Restart=always
+RestartSec=5
+User=root
+RuntimeDirectory=gre-health
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

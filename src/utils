@@ -1,0 +1,75 @@
+#!/bin/bash
+BASE_DIR="/opt/cross-cloud-gw"
+export LIB_DIR="$BASE_DIR/lib"
+CONFIG_DIR="/etc/cross-cloud-gw"
+CONFIG_FILE="${CONFIG_DIR}/config.conf"
+HA_FILE="${CONFIG_DIR}/ha.conf"
+REMOTE_IPS_FILE="${CONFIG_DIR}/remote_ips.conf"
+export KEEPALIVED_TEMPLATE="${CONFIG_DIR}/keepalived.template"
+export BIRD_TEMPLATE="${CONFIG_DIR}/bird.conf.template"
+export KEEPALIVED_CONF="/etc/keepalived/keepalived.conf"
+export BIRD_CONF="/etc/bird/bird.conf"
+export BIRD_ROUTES="/etc/bird/routes.conf"
+export MASTER_SERVICE="cross-cloud-gw-master.service"
+export BACKUP_SERVICE="cross-cloud-gw-backup.service"
+export HA_STATUS_FILE="/run/gre-health/healthy"
+LOG_DIR="/var/log/cross-cloud-gw"
+if [[ -z "${LOG_NAME:-}" ]]; then LOG_NAME="main"; fi
+LOG_FILE="$LOG_DIR/${LOG_NAME}.log"
+mkdir -p "$LOG_DIR" 2>/dev/null || true
+
+log() {
+    local msg
+    msg="[$(date '+%Y-%m-%d %H:%M:%S')] [$LOG_NAME] $*"
+    echo "$msg"
+    if [[ -w "$LOG_DIR" ]]; then echo "$msg" >> "$LOG_FILE" 2>/dev/null || true; fi
+}
+
+load_config() {
+    [[ -f "$CONFIG_FILE" ]] || { log "ERROR: $CONFIG_FILE missing"; exit 1; }
+    # shellcheck source=/dev/null
+    source "$CONFIG_FILE"
+}
+
+load_ha_config() {
+    [[ -f "$HA_FILE" ]] || { log "ERROR: $HA_FILE missing"; exit 1; }
+    # shellcheck source=/dev/null
+    source "$HA_FILE"
+}
+
+read_remote_ips() {
+    REMOTE_IPS=()
+    [[ -f "$REMOTE_IPS_FILE" ]] || return 0
+    while IFS= read -r l; do
+        l="${l%%#*}"
+        l="$(echo "$l" | tr -d '[:space:]')"
+        [[ -n "$l" ]] && REMOTE_IPS+=("$l")
+    done < "$REMOTE_IPS_FILE"
+}
+
+check_config_compatible() {
+    [[ -f "$CONFIG_FILE" ]] || return 1
+    grep -qE '^REMOTE_GWS=\(' "$CONFIG_FILE" 2>/dev/null || return 1
+    local f
+    for f in LOCAL_MGMT_IP BUSINESS_IF TABLE_ID; do
+        grep -qE "^${f}=" "$CONFIG_FILE" 2>/dev/null || return 1
+    done
+    return 0
+}
+
+# shellcheck disable=SC2034  # 这些全局量由调用方（tunnel/bird/status 等）在 source 后使用
+parse_remote_entry() { IFS=':' read -r REMOTE_MGMT LOCAL_TUN_IP REMOTE_TUN_IP METRIC GW_NAME <<< "$1"; }
+bird_is_available() { command -v bird >/dev/null 2>&1 && command -v birdc >/dev/null 2>&1; }
+bird_is_enabled() { [[ "${BIRD_ENABLED:-no}" == "yes" ]] && bird_is_available; }
+
+cleanup_policy_rules() {
+    local start="${PREF_START:-1000}"
+    local end="${PREF_END:-1099}"
+    local tri="${PREF_TRIANGULAR:-2000}"
+
+    # 一次 ip rule show + 一次 ip -force -batch，替代 100 次 fork
+    ip rule show 2>/dev/null \
+      | awk -F: -v s="$start" -v e="$end" -v t="$tri" \
+            '{p=$1+0; if ((p>=s && p<=e) || p==t || p==2001 || p==2005) print "rule del pref " p}' \
+      | ip -force -batch - 2>/dev/null || true
+}

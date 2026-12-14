@@ -1,0 +1,145 @@
+#!/bin/bash
+LOG_NAME="tunnel"
+# shellcheck source=utils
+source "$(dirname "$0")/utils"
+
+intranet_setup() {
+    load_config
+    # 默认用两台 GW 的管理口（CEN）地址做 intra 外层，无需额外配置；
+    # 仍可用 LOCAL_INTRA_IP / PEER_INTRA_IP 覆盖。
+    # shellcheck source=/dev/null
+    [[ -f "${HA_FILE:-/etc/cross-cloud-gw/ha.conf}" ]] && source "$HA_FILE"
+    local l_intra="${LOCAL_INTRA_IP:-${LOCAL_MGMT_IP:-}}"
+    local p_intra="${PEER_INTRA_IP:-${HA_PEER_MGMT_IP:-}}"
+    if [[ -z "$l_intra" || -z "$p_intra" ]]; then
+        log "  [intra] skipped: LOCAL_MGMT_IP/HA_PEER_MGMT_IP missing"
+        return 0
+    fi
+
+    # 内层 /30：MASTER 取 .1，BACKUP 取 .2（可用 INTRA_TUN_LOCAL/PEER 覆盖）
+    local l_tun="${INTRA_TUN_LOCAL:-}" p_tun="${INTRA_TUN_PEER:-}"
+    if [[ -z "$l_tun" || -z "$p_tun" ]]; then
+        # Hairpin tunnel inner /30: link-local per RFC 3927; MASTER=.1, BACKUP=.2
+        if [[ "${HA_ROLE:-}" == "BACKUP" ]]; then l_tun=169.254.99.2; p_tun=169.254.99.1
+        else l_tun=169.254.99.1; p_tun=169.254.99.2; fi
+    fi
+
+    local tun_name="${INTRA_TUN_NAME:-gre-intra}"
+    # 外层端点默认是两台 GW 的 CEN 地址，因此绑 CEN_IF；
+    # 若显式用业务口地址覆盖（LOCAL_INTRA_IP/PEER_INTRA_IP），则绑业务口。
+    local idev="dev ${CEN_IF:-eth0}"
+    if [[ -n "${LOCAL_INTRA_IP:-}" && -n "${PEER_INTRA_IP:-}" ]]; then idev="dev ${BUSINESS_IF}"; fi
+    ip link show "$tun_name" >/dev/null 2>&1 || \
+    ip tunnel add "$tun_name" mode gre local "$l_intra" remote "$p_intra" $idev ttl 64
+
+    ip link set "$tun_name" mtu "${INTRANET_MTU:-1476}" up
+    ip link set "$tun_name" type gre ignore-df 2>/dev/null || true
+
+    ip addr flush dev "$tun_name" 2>/dev/null || true
+    ip addr replace "${l_tun}/30" dev "$tun_name" 2>/dev/null || true
+    log "  [intra] $tun_name: ${l_intra}(${l_tun}) <-> ${p_intra}(${p_tun})"
+}
+
+setup() {
+    load_config
+    read_remote_ips
+    log "Loading kernel modules..."
+    modprobe nf_conntrack 2>/dev/null || true
+    modprobe nf_defrag_ipv4 2>/dev/null || true
+    
+    log "Setting kernel parameters..."
+    sysctl -w net.ipv4.ip_forward=1 >/dev/null
+    sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
+    sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null
+    sysctl -w net.ipv4.ip_nonlocal_bind=1 >/dev/null
+    for iface in /proc/sys/net/ipv4/conf/*/rp_filter; do echo 0 > "$iface" 2>/dev/null || true; done
+
+    intranet_setup
+
+    log "Creating cross-cloud GRE tunnels..."
+    local entry
+    for entry in "${REMOTE_GWS[@]}"; do
+        parse_remote_entry "$entry"
+        local tun_name="${TUNNEL_PREFIX:-gre}${GW_NAME}"
+        if ip link show "$tun_name" >/dev/null 2>&1; then
+            local ex_local ex_remote
+            ex_local=$(ip -4 addr show "$tun_name" 2>/dev/null | grep -oP 'inet \K[\d.]+' | head -1)
+            ex_remote=$(ip -d link show "$tun_name" 2>/dev/null | grep -oP 'remote \K[\d.]+' | head -1)
+            if [[ "$ex_local" != "$LOCAL_TUN_IP" || "$ex_remote" != "$REMOTE_MGMT" ]]; then
+                ip tunnel del "$tun_name" 2>/dev/null || true
+            fi
+        fi
+        if ! ip link show "$tun_name" >/dev/null 2>&1; then
+            ip tunnel add "$tun_name" mode gre local "$LOCAL_MGMT_IP" remote "$REMOTE_MGMT" dev "${CEN_IF:-eth0}" ttl 64
+        fi
+        ip addr replace "$LOCAL_TUN_IP"/30 dev "$tun_name"
+        ip link set "$tun_name" mtu "${TUNNEL_MTU:-1476}" up
+        ip link set "$tun_name" type gre ignore-df 2>/dev/null || true
+        log "  Tunnel $tun_name up: $LOCAL_TUN_IP -> $REMOTE_TUN_IP"
+    done
+
+    if bird_is_enabled; then log "BIRD enabled, skip static routing"; return 0; fi
+
+    log "Configuring static routing table $TABLE_ID..."
+    grep -qE "^\s*${TABLE_ID}\s+${TABLE_NAME}" /etc/iproute2/rt_tables 2>/dev/null || echo "${TABLE_ID} ${TABLE_NAME}" >> /etc/iproute2/rt_tables
+    ip route flush table "$TABLE_ID" 2>/dev/null || true
+    
+    for ip in "${REMOTE_IPS[@]}"; do
+        local prefix="$ip"
+        [[ "$prefix" != *"/"* ]] && prefix="${ip}/32"
+        
+        for entry in "${REMOTE_GWS[@]}"; do
+            parse_remote_entry "$entry"
+            local tun_name="${TUNNEL_PREFIX:-gre}${GW_NAME}"
+            if ip link show "$tun_name" >/dev/null 2>&1; then
+                ip route replace "$prefix" via "$REMOTE_TUN_IP" dev "$tun_name" table "$TABLE_ID" metric "$METRIC"
+            fi
+        done
+    done
+}
+
+update_routes() {
+    load_config
+    read_remote_ips
+    if bird_is_enabled; then return 0; fi
+    ip route flush table "$TABLE_ID" 2>/dev/null || true
+    
+    for ip in "${REMOTE_IPS[@]}"; do
+        local prefix="$ip"
+        [[ "$prefix" != *"/"* ]] && prefix="${ip}/32"
+        
+        for entry in "${REMOTE_GWS[@]}"; do
+            parse_remote_entry "$entry"
+            local tun_name="${TUNNEL_PREFIX:-gre}${GW_NAME}"
+            if ip link show "$tun_name" >/dev/null 2>&1; then 
+                ip route replace "$prefix" via "$REMOTE_TUN_IP" dev "$tun_name" table "$TABLE_ID" metric "$METRIC"
+            fi
+        done
+    done
+}
+
+cleanup() {
+    load_config 2>/dev/null || true
+    log "Cleaning tunnels..."
+    ip tunnel del gre0 2>/dev/null || true
+    ip tunnel del "${INTRA_TUN_NAME:-gre-intra}" 2>/dev/null || true
+    local prefix="${TUNNEL_PREFIX:-gre}"
+    local first
+    while ip tunnel show 2>/dev/null | grep -q "^${prefix}"; do
+        first=$(ip tunnel show 2>/dev/null | grep "^${prefix}" | head -1 | cut -d: -f1)
+        [[ -n "$first" ]] || break
+        ip tunnel del "$first" 2>/dev/null || break
+    done
+    ip route flush table "${TABLE_ID:-100}" 2>/dev/null || true
+    if [[ -n "${TABLE_ID:-}" ]]; then 
+        sed -i.bak "/^\s*${TABLE_ID}\s\+/d" /etc/iproute2/rt_tables 2>/dev/null || true; 
+    fi
+}
+
+case "${1:-}" in
+    intranet-setup) intranet_setup ;;
+    setup)          setup ;;
+    update-routes)  update_routes ;;
+    cleanup)        cleanup ;;
+    *) echo "Usage: $0 {intranet-setup|setup|update-routes|cleanup}"; exit 1 ;;
+esac
