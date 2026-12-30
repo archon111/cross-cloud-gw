@@ -47,20 +47,21 @@ def vip(side):
 
 
 class Lab:
-    def __init__(self, root, version, results):
+    def __init__(self, root, version, scenario, results):
         self.root = root
         self.version = version
+        self.scenario = scenario
         self.results = results
         self.names = {}
         self.services = {}
-        self.log = OUT / f"v{version}"
+        self.log = OUT / f"v{version}-{scenario}"
         self.log.mkdir(exist_ok=True)
 
     def ns(self, node, *args, **kw):
         return run("ip", "netns", "exec", self.names[node], *args, **kw)
 
     def record(self, name, **data):
-        row = {"version": self.version, "check": name, **data}
+        row = {"version": self.version, "scenario": self.scenario, "check": name, **data}
         self.results.append(row)
         print(json.dumps(row), flush=True)
 
@@ -75,6 +76,12 @@ class Lab:
         for key, proc in self.services.items():
             if proc.poll() is not None:
                 raise RuntimeError(f"{key} stopped with exit {proc.returncode}")
+
+    def block(self, x, y, enabled):
+        # Drop GRE only, in both directions. Management and VRRP stay up.
+        for node, peer in ((x, y), (y, x)):
+            action = ["-I", "INPUT", "1"] if enabled else ["-D", "INPUT"]
+            self.ns(node, "iptables", *action, "-s", OUTER[peer], "-p", "gre", "-j", "DROP")
 
     def build(self):
         # Keep the underlay and both LAN bridges out of the runner's namespace.
@@ -96,6 +103,12 @@ class Lab:
                 self.ns(node, "ip", "route", "add", addr(other(side)) + "/32", "dev", "eth0")
         for node in GWS:
             self.prepare(node)
+        # Make link establishment order explicit instead of relying on scheduler timing.
+        if self.scenario == "direct-first":
+            self.block("x1", "y2", True)
+            self.block("x2", "y1", True)
+        else:
+            self.block("x1", "y1", True)
         for node in GWS:
             d = self.root / node
             self.service(node, "bird", "bird", "-d", "-c", d / "bird.conf",
@@ -190,13 +203,20 @@ vrrp_instance VI_GRE {{
     def route(self, node):
         return self.ns(node, "ip", "route", "show", "table", "100", check=False)
 
-    def converged(self):
+    def decision(self, node):
+        # Ask the FIB for a forwarded packet, including the production iif and source.
+        target = addr(other(node[0]))
+        lookup = self.ns(node, "ip", "-j", "route", "get", target, "from", addr(node[0]),
+                         "iif", "eth1", check=False)
+        return json.loads(lookup)[0].get("dev") if lookup else None
+
+    def converged(self, expected=(2, 2, 2, 2)):
         self.check_services()
-        for node in GWS:
+        for node, count in zip(GWS, expected):
             if self.master(node) != node.endswith("1"):
                 return False
             up = [row for row in self.sessions(node).splitlines() if "Up" in row.split()]
-            if len(up) != 2 or addr(other(node[0])) not in self.route(node):
+            if len(up) != count or addr(other(node[0])) not in self.route(node):
                 return False
         return True
 
@@ -212,8 +232,10 @@ vrrp_instance VI_GRE {{
                     "-p", "icmp", "-j", "DROP")
 
     def ping(self, side):
-        self.ns(side, "ping", "-I", "eth0", "-q", "-c", "3", "-i", "0.2",
-                "-W", "1", addr(other(side)))
+        output = self.ns(side, "ping", "-I", "eth0", "-q", "-c", "3", "-i", "0.2",
+                         "-W", "1", addr(other(side)))
+        if " 0% packet loss" not in output:
+            raise AssertionError(output)
 
     def verify_handoff(self):
         counts = {}
@@ -228,28 +250,41 @@ vrrp_instance VI_GRE {{
 
     def exercise(self):
         self.build()
-        wait_for("four BIRD/VRRP nodes", self.converged, 25)
+        direct = self.scenario == "direct-first"
+        expected = (1, 1, 1, 1) if direct else (1, 2, 1, 2)
+        wait_for("initial BFD/VRRP", lambda: self.converged(expected), 20)
         for node in GWS:
             self.apply_role(node)
-        self.record("four BFD links and two VRRP pairs", routes={g:self.route(g) for g in GWS})
-        self.ping("x")
-        self.ping("y")
-        self.record("initial bidirectional delivery")
+        if direct:
+            self.ping("x")
+            self.ping("y")
+            self.record("direct path working before alternatives join")
+            self.block("x1", "y2", False)
+            self.block("x2", "y1", False)
+            wait_for("all four BFD links", self.converged)
+            self.ping("x")
+            self.ping("y")
+            self.record("four links up", routes={g: self.route(g) for g in GWS},
+                        selected={g: self.decision(g) for g in ("x1", "y1")})
+            start = time.monotonic()
+            self.block("x1", "y1", True)
+            wait_for("both BFD peers down", lambda: self.converged((1, 2, 1, 2)))
+            self.record("BFD down", observed_s=round(time.monotonic() - start, 3))
+            while time.monotonic() - start < 8:
+                if self.decision("x1") == "grey2" and self.decision("y1") == "grex2":
+                    break
+                time.sleep(0.1)
+            elapsed = round(time.monotonic() - start, 3)
+            selected = {g: self.decision(g) for g in ("x1", "y1")}
+            self.record("FIB after loss", selected=selected, observed_s=elapsed,
+                        routes={g: self.route(g) for g in selected})
+            if selected != {"x1": "grey2", "y1": "grex2"}:
+                for g in selected:
+                    print(g, self.ns(g, "birdc", "-s", self.root / g / "bird.ctl", "show",
+                                     "route", "for", addr(other(g[0])), "all", check=False))
+                self.ping("x")
+                raise AssertionError("FIB did not switch to the live tunnels")
         before = self.verify_handoff()
-        start = time.monotonic()
-        # Drop only outer GRE for the main pair. VRRP remains reachable.
-        for node, peer in (("x1", "y1"), ("y1", "x1")):
-            self.ns(node, "iptables", "-I", "INPUT", "1", "-s", OUTER[peer], "-p", "gre", "-j", "DROP")
-
-        def alternate():
-            self.check_services()
-            return all(f"dev gre{peer}" in self.route(node) and
-                       any("gre" + peer[0] + "1" in row and "Down" in row.split()
-                           for row in self.sessions(node).splitlines())
-                       for node, peer in (("x1", "y2"), ("y1", "x2")))
-
-        wait_for("X1-Y1 down and both alternate routes", alternate)
-        elapsed = round(time.monotonic() - start, 3)
         self.ping("x")
         self.ping("y")
         after = self.verify_handoff()
@@ -257,10 +292,9 @@ vrrp_instance VI_GRE {{
             raise AssertionError(f"intra TX did not grow on both sides: {before} -> {after}")
         if not all(self.master(n) == n.endswith("1") for n in GWS):
             raise AssertionError("unexpected VRRP change")
-        self.record("single tunnel loss and triangular forwarding",
-                    detection_and_route_observed_s=elapsed, intra_before=before, intra_after=after)
-        for node, peer in (("x1", "y1"), ("y1", "x1")):
-            self.ns(node, "iptables", "-D", "INPUT", "-s", OUTER[peer], "-p", "gre", "-j", "DROP")
+        self.record("bidirectional handoff, no direct standby delivery",
+                    intra_before=before, intra_after=after)
+        self.block("x1", "y1", False)
         wait_for("four links restored", self.converged)
         self.ping("x")
         self.record("links restored")
@@ -294,9 +328,10 @@ def main():
     OUT.mkdir(exist_ok=True)
     results = []
     failed = False
-    for version in (2, 3):
+    for version, scenario in ((2, "alternate-first"), (3, "alternate-first"),
+                              (2, "direct-first"), (3, "direct-first")):
         with tempfile.TemporaryDirectory(prefix="gwlab-") as tmp:
-            lab = Lab(Path(tmp), version, results)
+            lab = Lab(Path(tmp), version, scenario, results)
             try:
                 lab.exercise()
             except Exception as exc:
@@ -312,7 +347,7 @@ def main():
     with (OUT / "summary.md").open("w") as out:
         print("### Isolated Linux lab\n", file=out)
         for row in results:
-            print(f"- VRRPv{row['version']} — {row['check']}", file=out)
+            print(f"- VRRPv{row['version']} / {row['scenario']} — {row['check']}", file=out)
         print("\nTest adapter runs the real network scripts without systemd. "
               "No production failover SLA verdict.", file=out)
     if failed:
