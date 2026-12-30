@@ -33,6 +33,11 @@ jobs:
         run: python3 tests/unit/test_decisions.py
 
   network:
+    name: network / ${{ matrix.scenario }}
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [alternate-first, direct-first]
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -53,7 +58,7 @@ jobs:
       - name: Exercise both sides of the gateway topology
         run: |
           mkdir reports
-          sudo env GATEWAY_LAB=disposable python3 -u tests/topology/lab.py
+          sudo env GATEWAY_LAB=disposable python3 -u tests/topology/lab.py "${{ matrix.scenario }}"
       - name: Publish result summary
         if: always()
         run: |
@@ -65,7 +70,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
-          name: ha-baseline-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ha-${{ matrix.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: reports/
           if-no-files-found: warn
           retention-days: 7

@@ -1,4 +1,5 @@
 """Disposable six-node Linux dataplane lab. Run only on a fresh CI runner."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -212,13 +213,16 @@ vrrp_instance VI_GRE {{
                          "iif", "eth1", check=False)
         return json.loads(lookup)[0].get("dev") if lookup else None
 
-    def converged(self, expected=(2, 2, 2, 2)):
+    def converged(self, blocked=()):
         self.check_services()
-        for node, count in zip(GWS, expected):
+        for node in GWS:
             if self.master(node) != node.endswith("1"):
                 return False
-            up = [row for row in self.sessions(node).splitlines() if "Up" in row.split()]
-            if len(up) != count or addr(other(node[0])) not in self.route(node):
+            states = {row[1]: row[2] for line in self.sessions(node).splitlines()
+                      if len(row := line.split()) >= 3 and row[1].startswith("gre")}
+            expected = {"gre" + (y if x == node else x): "Down" if (x, y) in blocked else "Up"
+                        for x, y, _, _ in LINKS if node in (x, y)}
+            if states != expected or addr(other(node[0])) not in self.route(node):
                 return False
         return True
 
@@ -251,8 +255,30 @@ vrrp_instance VI_GRE {{
         return counts
 
     def isolate_master(self):
+        # Timestamp packets on the client itself, even while net apply is running.
+        mac = json.loads(self.ns("x2", "ip", "-j", "link", "show", "eth1"))[0]["address"]
+        trace = self.log / "x-trace.log"
+        self.service("x", "trace", "tcpdump", "-n", "-l", "-tt", "-e", "-i", "eth0",
+                     "-Q", "in", "arp or (icmp and icmp[0] == 0)")
+        wait_for("client capture ready", lambda: "listening on" in trace.read_text(), 4)
+        self.service("x", "flow", "ping", "-n", "-D", "-i", "0.05", "-I", "eth0", addr("y"))
+        wait_for("client replies before isolation", lambda: "echo reply" in trace.read_text(), 4)
+
+        def observed(kind):
+            for line in trace.read_text().splitlines():
+                parts = line.split()
+                if len(parts) < 3 or parts[1] != mac or kind not in line:
+                    continue
+                if kind == "ARP" and line.count(addr("y")) < 2:
+                    continue
+                elapsed = float(parts[0]) - epoch
+                if elapsed >= 0:
+                    return round(elapsed, 3)
+            return None
+
         # Disconnect X1 at both switch ports. Do not stop Keepalived gracefully:
         # a priority-zero advertisement would shorten the backup's timeout.
+        epoch = time.time()
         start = time.monotonic()
         self.ns("fabric", "ip", "link", "set", "x1eth0", "down")
         self.ns("fabric", "ip", "link", "set", "x1eth1", "down")
@@ -265,21 +291,31 @@ vrrp_instance VI_GRE {{
                 "-p", "icmp", "-j", "DROP")
         self.apply_role("x2")
         ready = time.monotonic()
-        self.ns("x", "ping", "-c", "1", "-W", "1", addr("y"))
-        reply = time.monotonic()
+        wait_for("first reply from X2", lambda: observed("echo reply") is not None, 5)
         self.ping("y")
+        garp = observed("ARP")
+        reply = observed("echo reply")
         self.record("X1 isolated, X2 elected, mock clients reachable",
                     election_seen_s=round(elected - start, 3),
                     net_apply_finished_s=round(ready - start, 3),
-                    first_reply_seen_s=round(reply - start, 3))
+                    first_garp_seen_s=garp, first_reply_seen_s=reply)
+        if garp is None:
+            raise AssertionError("no X2 GARP for the synthetic destination on the client")
+        if reply > 5:
+            raise AssertionError("client recovery exceeded five seconds in the lab")
 
     def exercise(self):
         self.build()
         direct = self.scenario == "direct-first"
-        expected = (1, 1, 1, 1) if direct else (1, 2, 1, 2)
-        wait_for("initial BFD/VRRP", lambda: self.converged(expected), 20)
+        no_direct = (("x1", "y1"),)
+        blocked = (("x1", "y2"), ("x2", "y1")) if direct else no_direct
+        wait_for("initial BFD/VRRP", lambda: self.converged(blocked), 20)
         for node in GWS:
             self.apply_role(node)
+        wait_for("initial bidirectional reachability", lambda: all(
+            "1 received" in self.ns(side, "ping", "-c", "1", "-W", "1",
+                                    addr(other(side)), check=False)
+            for side in ("x", "y")), seconds=6)
         if direct:
             self.ping("x")
             self.ping("y")
@@ -293,21 +329,23 @@ vrrp_instance VI_GRE {{
                         selected={g: self.decision(g) for g in ("x1", "y1")})
             start = time.monotonic()
             self.block("x1", "y1", True)
-            wait_for("both BFD peers down", lambda: self.converged((1, 2, 1, 2)))
-            self.record("BFD down", observed_s=round(time.monotonic() - start, 3))
+            wait_for("both BFD peers down", lambda: self.converged(no_direct))
+            self.record("BFD down", observed_s=round(time.monotonic() - start, 3),
+                        sessions={g: self.sessions(g) for g in ("x1", "y1")})
             while time.monotonic() - start < 8:
                 if self.decision("x1") == "grey2" and self.decision("y1") == "grex2":
                     break
                 time.sleep(0.1)
             elapsed = round(time.monotonic() - start, 3)
             selected = {g: self.decision(g) for g in ("x1", "y1")}
-            self.record("FIB after loss", selected=selected, observed_s=elapsed,
+            bird = {g: self.ns(g, "birdc", "-s", self.root / g / "bird.ctl", "show",
+                               "route", "for", addr(other(g[0])), "all") for g in selected}
+            self.record("FIB after loss", selected=selected, observed_s=elapsed, bird=bird,
                         routes={g: self.route(g) for g in selected})
             if selected != {"x1": "grey2", "y1": "grex2"}:
-                for g in selected:
-                    print(g, self.ns(g, "birdc", "-s", self.root / g / "bird.ctl", "show",
-                                     "route", "for", addr(other(g[0])), "all", check=False))
-                self.ping("x")
+                self.record("reachability with stale routes", ping={
+                    s: self.ns(s, "ping", "-q", "-c", "3", "-i", "0.2", "-W", "1",
+                               addr(other(s)), check=False) for s in ("x", "y")})
                 raise AssertionError("FIB did not switch to the live tunnels")
         before = self.verify_handoff()
         self.ping("x")
@@ -330,7 +368,7 @@ vrrp_instance VI_GRE {{
         for node in GWS:
             if node not in self.names:
                 continue
-            for cmd in (("ip", "-br", "addr"), ("ip", "rule"),
+            for cmd in (("ip", "-br", "addr"), ("ip", "rule"), ("ip", "neigh"),
                         ("ip", "route", "show", "table", "all"), ("iptables", "-nvxL"),
                         ("iptables", "-t", "raw", "-nvxL"),
                         ("birdc", "-s", self.root / node / "bird.ctl", "show", "bfd", "sessions")):
@@ -351,15 +389,17 @@ vrrp_instance VI_GRE {{
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("scenario", choices=("alternate-first", "direct-first"))
+    args = parser.parse_args()
     if os.geteuid() or os.environ.get("GATEWAY_LAB") != "disposable":
         raise SystemExit("Requires root in a disposable test VM with GATEWAY_LAB=disposable")
     OUT.mkdir(exist_ok=True)
     results = []
     failed = False
-    for version, scenario in ((2, "alternate-first"), (3, "alternate-first"),
-                              (2, "direct-first"), (3, "direct-first")):
+    for version in (2, 3):
         with tempfile.TemporaryDirectory(prefix="gwlab-") as tmp:
-            lab = Lab(Path(tmp), version, scenario, results)
+            lab = Lab(Path(tmp), version, args.scenario, results)
             try:
                 lab.exercise()
             except Exception as exc:
@@ -375,7 +415,9 @@ def main():
     with (OUT / "summary.md").open("w") as out:
         print("### Isolated Linux lab\n", file=out)
         for row in results:
-            print(f"- VRRPv{row['version']} / {row['scenario']} — {row['check']}", file=out)
+            details = " ".join(f"{k}={v}" for k, v in row.items()
+                               if k.endswith("_s") or k in ("selected", "intra_after"))
+            print(f"- VRRPv{row['version']} / {row['scenario']} — {row['check']} {details}", file=out)
         print("\nTest adapter runs the real network scripts without systemd. "
               "No production failover SLA verdict.", file=out)
     if failed:
