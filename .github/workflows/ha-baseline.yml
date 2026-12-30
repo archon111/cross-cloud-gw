@@ -37,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [alternate-first, direct-first]
+        scenario: [alternate-first, direct-first, late-prefix]
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:

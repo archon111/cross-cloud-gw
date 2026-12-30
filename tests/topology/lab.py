@@ -35,8 +35,8 @@ def wait_for(label, predicate, seconds=15):
     raise AssertionError(f"Timeout waiting for {label}")
 
 
-def addr(side):
-    return LAN[side] + ".10"
+def addr(side, host=10):
+    return f"{LAN[side]}.{host}"
 
 
 def other(side):
@@ -107,7 +107,7 @@ class Lab:
         for node in GWS:
             self.prepare(node)
         # Make link establishment order explicit instead of relying on scheduler timing.
-        if self.scenario == "direct-first":
+        if self.scenario != "alternate-first":
             self.block("x1", "y2", True)
             self.block("x2", "y1", True)
         else:
@@ -206,12 +206,52 @@ vrrp_instance VI_GRE {{
     def route(self, node):
         return self.ns(node, "ip", "route", "show", "table", "100", check=False)
 
-    def decision(self, node):
+    def decision(self, node, host=10):
         # Ask the FIB for a forwarded packet, including the production iif and source.
-        target = addr(other(node[0]))
-        lookup = self.ns(node, "ip", "-j", "route", "get", target, "from", addr(node[0]),
+        target = addr(other(node[0]), host)
+        lookup = self.ns(node, "ip", "-j", "route", "get", target, "from", addr(node[0], host),
                          "iif", "eth1", check=False)
         return json.loads(lookup)[0].get("dev") if lookup else None
+
+    def bird_routes(self, host=10):
+        return {g: self.ns(g, "birdc", "-s", self.root / g / "bird.ctl", "show",
+                           "route", "for", addr(other(g[0]), host), "all") for g in ("x1", "y1")}
+
+    def add_client_pair(self):
+        # Keep .10 installed. Add .11 only once all four links have come up.
+        for side in ("x", "y"):
+            self.ns(side, "ip", "addr", "add", addr(side, 11) + "/32", "dev", "eth0")
+            self.ns(side, "ip", "route", "add", addr(other(side), 11) + "/32", "dev", "eth0")
+        for node in GWS:
+            d = self.root / node
+            with (d / "remote_ips.conf").open("a") as stream:
+                print(addr(other(node[0]), 11), file=stream)
+            # The standby's rules cover the whole subnet. Do not trigger
+            # --reload-ips there: its role change is a separate unit test.
+            if self.master(node):
+                self.apply_role(node)
+            self.ns(node, "bash", d / "generate")
+            self.ns(node, "bird", "-p", "-c", d / "bird.conf")
+            self.ns(node, "birdc", "-s", d / "bird.ctl", "configure")
+        wait_for("both addresses on four live links", lambda: self.converged() and all(
+            addr(other(n[0]), 11) in self.route(n) for n in GWS))
+        self.compare_clients("before loss")
+
+    def compare_clients(self, phase):
+        failed = []
+        for host in (10, 11):
+            selected = {g: self.decision(g, host) for g in ("x1", "y1")}
+            ping = {s: self.ns(s, "ping", "-q", "-c", "3", "-i", "0.2", "-W", "1",
+                               "-I", addr(s, host), addr(other(s), host), check=False)
+                    for s in ("x", "y")}
+            received = {s: "3 received" in output for s, output in ping.items()}
+            self.record(f"pair .{host} {phase}", selected=selected, all_received=received,
+                        bird=self.bird_routes(host), ping=ping)
+            if not all(received.values()):
+                failed.append(host)
+        self.verify_handoff()
+        if failed:
+            raise AssertionError(f"client pairs with packet loss {phase}: {failed}")
 
     def converged(self, blocked=()):
         self.check_services()
@@ -306,7 +346,7 @@ vrrp_instance VI_GRE {{
 
     def exercise(self):
         self.build()
-        direct = self.scenario == "direct-first"
+        direct = self.scenario != "alternate-first"
         no_direct = (("x1", "y1"),)
         blocked = (("x1", "y2"), ("x2", "y1")) if direct else no_direct
         wait_for("initial BFD/VRRP", lambda: self.converged(blocked), 20)
@@ -323,9 +363,12 @@ vrrp_instance VI_GRE {{
             self.block("x1", "y2", False)
             self.block("x2", "y1", False)
             wait_for("all four BFD links", self.converged)
+            if self.scenario == "late-prefix":
+                self.add_client_pair()
             self.ping("x")
             self.ping("y")
             self.record("four links up", routes={g: self.route(g) for g in GWS},
+                        bird=self.bird_routes(),
                         selected={g: self.decision(g) for g in ("x1", "y1")})
             start = time.monotonic()
             self.block("x1", "y1", True)
@@ -338,10 +381,10 @@ vrrp_instance VI_GRE {{
                 time.sleep(0.1)
             elapsed = round(time.monotonic() - start, 3)
             selected = {g: self.decision(g) for g in ("x1", "y1")}
-            bird = {g: self.ns(g, "birdc", "-s", self.root / g / "bird.ctl", "show",
-                               "route", "for", addr(other(g[0])), "all") for g in selected}
-            self.record("FIB after loss", selected=selected, observed_s=elapsed, bird=bird,
+            self.record("FIB after loss", selected=selected, observed_s=elapsed, bird=self.bird_routes(),
                         routes={g: self.route(g) for g in selected})
+            if self.scenario == "late-prefix":
+                self.compare_clients("after loss")
             if selected != {"x1": "grey2", "y1": "grex2"}:
                 self.record("reachability with stale routes", ping={
                     s: self.ns(s, "ping", "-q", "-c", "3", "-i", "0.2", "-W", "1",
@@ -390,7 +433,7 @@ vrrp_instance VI_GRE {{
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("scenario", choices=("alternate-first", "direct-first"))
+    parser.add_argument("scenario", choices=("alternate-first", "direct-first", "late-prefix"))
     args = parser.parse_args()
     if os.geteuid() or os.environ.get("GATEWAY_LAB") != "disposable":
         raise SystemExit("Requires root in a disposable test VM with GATEWAY_LAB=disposable")
@@ -416,7 +459,7 @@ def main():
         print("### Isolated Linux lab\n", file=out)
         for row in results:
             details = " ".join(f"{k}={v}" for k, v in row.items()
-                               if k.endswith("_s") or k in ("selected", "intra_after"))
+                               if k.endswith("_s") or k in ("selected", "intra_after", "all_received"))
             print(f"- VRRPv{row['version']} / {row['scenario']} — {row['check']} {details}", file=out)
         print("\nTest adapter runs the real network scripts without systemd. "
               "No production failover SLA verdict.", file=out)
