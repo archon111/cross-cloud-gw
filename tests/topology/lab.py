@@ -80,8 +80,10 @@ class Lab:
     def block(self, x, y, enabled):
         # Drop GRE only, in both directions. Management and VRRP stay up.
         for node, peer in ((x, y), (y, x)):
-            action = ["-I", "INPUT", "1"] if enabled else ["-D", "INPUT"]
-            self.ns(node, "iptables", *action, "-s", OUTER[peer], "-p", "gre", "-j", "DROP")
+            # src/net owns filter/INPUT and removes all existing GRE rules there.
+            action = ["-I", "PREROUTING", "1"] if enabled else ["-D", "PREROUTING"]
+            self.ns(node, "iptables", "-t", "raw", *action, "-s", OUTER[peer],
+                    "-p", "gre", "-j", "DROP")
 
     def build(self):
         # Keep the underlay and both LAN bridges out of the runner's namespace.
@@ -248,6 +250,29 @@ vrrp_instance VI_GRE {{
                 raise AssertionError(f"{node} attempted direct delivery")
         return counts
 
+    def isolate_master(self):
+        # Disconnect X1 at both switch ports. Do not stop Keepalived gracefully:
+        # a priority-zero advertisement would shorten the backup's timeout.
+        start = time.monotonic()
+        self.ns("fabric", "ip", "link", "set", "x1eth0", "down")
+        self.ns("fabric", "ip", "link", "set", "x1eth1", "down")
+        wait_for("X2 elected", lambda: self.master("x2"), seconds=8)
+        elected = time.monotonic()
+        if addr("y") not in self.route("x2"):
+            raise AssertionError("no route at takeover")
+        # Cloud filter is attached to the standby role only.
+        self.ns("x2", "iptables", "-D", "FORWARD", "-i", "gre+", "-o", "eth1",
+                "-p", "icmp", "-j", "DROP")
+        self.apply_role("x2")
+        ready = time.monotonic()
+        self.ns("x", "ping", "-c", "1", "-W", "1", addr("y"))
+        reply = time.monotonic()
+        self.ping("y")
+        self.record("X1 isolated, X2 elected, mock clients reachable",
+                    election_seen_s=round(elected - start, 3),
+                    net_apply_finished_s=round(ready - start, 3),
+                    first_reply_seen_s=round(reply - start, 3))
+
     def exercise(self):
         self.build()
         direct = self.scenario == "direct-first"
@@ -298,6 +323,8 @@ vrrp_instance VI_GRE {{
         wait_for("four links restored", self.converged)
         self.ping("x")
         self.record("links restored")
+        if not direct:
+            self.isolate_master()
 
     def diagnostics(self):
         for node in GWS:
@@ -305,6 +332,7 @@ vrrp_instance VI_GRE {{
                 continue
             for cmd in (("ip", "-br", "addr"), ("ip", "rule"),
                         ("ip", "route", "show", "table", "all"), ("iptables", "-nvxL"),
+                        ("iptables", "-t", "raw", "-nvxL"),
                         ("birdc", "-s", self.root / node / "bird.ctl", "show", "bfd", "sessions")):
                 print(node, self.ns(node, *cmd, check=False))
 
