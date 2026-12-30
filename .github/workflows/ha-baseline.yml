@@ -20,8 +20,15 @@ jobs:
         run: |
           mapfile -t scripts < <(git grep -l '^#!/bin/bash' -- src '*.sh')
           test "${#scripts[@]}" -gt 0
-          for script in "${scripts[@]}"; do bash -n "$script"; done
-          shellcheck --severity=error "${scripts[@]}"
+          for script in "${scripts[@]}"; do
+            bash -n "$script"
+            if [[ $script == shellcheck-run.sh ]]; then
+              # The Chinese heading is prose, not a ShellCheck directive.
+              sed '2s/^# shellcheck 门禁/# ShellCheck 门禁/' "$script" | shellcheck -S error -s bash -
+            else
+              shellcheck -S error "$script"
+            fi
+          done
       - name: Exercise production decisions with controlled command output
         run: python3 tests/unit/test_decisions.py
 
@@ -43,3 +50,22 @@ jobs:
             exit 1
           fi
           echo '### Linux network prerequisites verified' >> "$GITHUB_STEP_SUMMARY"
+      - name: Exercise both sides of the gateway topology
+        run: |
+          mkdir reports
+          sudo env GATEWAY_LAB=disposable python3 -u tests/topology/lab.py
+      - name: Publish result summary
+        if: always()
+        run: |
+          if test -f reports/summary.md; then
+            cat reports/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '### Integration unavailable — no verdict' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: ha-baseline-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 7
