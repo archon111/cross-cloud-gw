@@ -1,0 +1,45 @@
+name: HA baseline
+
+on:
+  push:
+    branches: [ci/ha-baseline]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Parse scripts and check for ShellCheck errors
+        run: |
+          mapfile -t scripts < <(git grep -l '^#!/bin/bash' -- src '*.sh')
+          test "${#scripts[@]}" -gt 0
+          for script in "${scripts[@]}"; do bash -n "$script"; done
+          shellcheck --severity=error "${scripts[@]}"
+      - name: Exercise production decisions with controlled command output
+        run: python3 tests/unit/test_decisions.py
+
+  network:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install lab dependencies
+        run: |
+          sudo apt-get -q update
+          sudo apt-get -y --no-install-recommends install bird2 keepalived iproute2 iptables iputils-arping iputils-ping tcpdump
+      - name: Check actual Linux networking capabilities
+        run: |
+          if ! sudo bash tests/topology/preflight.sh; then
+            echo '### BLOCKED — network prerequisites unavailable. No integration verdict.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo '### Linux network prerequisites verified' >> "$GITHUB_STEP_SUMMARY"
