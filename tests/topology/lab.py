@@ -224,17 +224,41 @@ vrrp_instance VI_GRE {{
         for side in ("x", "y"):
             self.ns(side, "ip", "addr", "add", addr(side, 11) + "/32", "dev", "eth0")
             self.ns(side, "ip", "route", "add", addr(other(side), 11) + "/32", "dev", "eth0")
-        for node in GWS:
+        # Use the real reload decision. Adapt systemd to the current VIP owner
+        # and use per-namespace BIRD sockets instead of the host service.
+        source = (SRC / "cross-cloud-gw").read_text()
+        commands = source[source.index("runtime_role() {"):source.index('case "${1:-}" in')]
+        adapter = r"""
+            d=$1
+            active=$2
+            source "$d/utils"
+            systemctl() {
+                [[ $1 == kill ]] && return 0
+                [[ $1 == is-active && ${!#} == "$active" ]]
+            }
+            bird_lab() {
+                bash "$d/generate" && bird -p -c "$d/bird.conf" &&
+                    birdc -s "$d/bird.ctl" configure
+            }
+            net_lab() { bash "$d/net" "$@"; }
+            BIRD=bird_lab
+            NET=net_lab
+        """
+        for node in ("x2", "y2", "x1", "y1"):
             d = self.root / node
             with (d / "remote_ips.conf").open("a") as stream:
                 print(addr(other(node[0]), 11), file=stream)
-            # The standby's rules cover the whole subnet. Do not trigger
-            # --reload-ips there: its role change is a separate unit test.
-            if self.master(node):
-                self.apply_role(node)
-            self.ns(node, "bash", d / "generate")
-            self.ns(node, "bird", "-p", "-c", d / "bird.conf")
-            self.ns(node, "birdc", "-s", d / "bird.ctl", "configure")
+            role = "master" if self.master(node) else "backup"
+            prior = self.ns(node, "ip", "rule")
+            self.ns(node, "bash", "-c", adapter + commands + "\ncmd_reload_ips\n",
+                    "reload", d, f"cross-cloud-gw-{role}.service")
+            if role == "backup":
+                if (self.ns(node, "sysctl", "-n", "net.ipv4.conf.eth1.proxy_arp") != "0"
+                        or self.ns(node, "ip", "neigh", "show", "proxy", "dev", "eth1")
+                        or self.ns(node, "ip", "rule") != prior
+                        or "gre-intra" not in self.ns(node, "ip", "route", "show", "table", "200")):
+                    raise AssertionError(f"standby {node} changed forwarding on IP reload")
+                self.record("standby reload preserved handoff and disabled proxy ARP", node=node)
         wait_for("both addresses on four live links", lambda: self.converged() and all(
             addr(other(n[0]), 11) in self.route(n) for n in GWS))
         self.compare_clients("before loss")

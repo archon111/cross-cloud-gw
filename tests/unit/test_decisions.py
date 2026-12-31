@@ -32,11 +32,11 @@ REMOTE_GWS=('198.51.100.1:169.254.1.1:169.254.1.2:100:a'
 """
 
 
-def health(prefix="192.0.2.10/32", state="Up"):
+def health(prefix="192.0.2.10/32", state="Up", target="192.0.2.10"):
     # Exercise the production route matcher and session parser, never the heal loop.
     return shell(PEERS + """
         TABLE_ID=100
-        REMOTE_IPS=(192.0.2.10)
+        REMOTE_IPS=("$TARGET")
         USE_BIRD=1
         ip() { echo "$PREFIX via 169.254.1.2 dev grea"; }
         timeout() {
@@ -48,7 +48,34 @@ def health(prefix="192.0.2.10/32", state="Up"):
     """ + section("check_gre_loop", "    any_bfd_up=0", "        # BFD 卡死探测") + """
         fi
         echo "$routes_ok $any_bfd_up ${#bfd_down_list[@]}"
-    """, PREFIX=prefix, STATE=state)
+    """, PREFIX=prefix, STATE=state, TARGET=target)
+
+
+def repeated_samples(state):
+    # Run the real unknown-state gate, stopping before any probe or repair.
+    return shell(PEERS + """
+        TABLE_ID=100
+        REMOTE_IPS=(192.0.2.10)
+        USE_BIRD=1
+        UNKNOWN_COUNT=0
+        FAIL_COUNT=2
+        STUCK_COUNT=2
+        ip() { echo "192.0.2.10 via 169.254.1.2 dev grea"; }
+        timeout() {
+            [[ $STATE = timeout ]] && return 124
+            echo '169.254.1.2 grea Down'
+            if [[ $STATE = complete ]]; then echo '169.254.2.2 greb Down'; fi
+        }
+        log() { :; }
+        systemctl() { [[ $1 = is-failed ]] && return 1; echo "unexpected $*"; }
+        sleep() { :; }
+        for round in {1..5}; do
+    """ + section("check_gre_loop", "    any_bfd_up=0", "        if [[ ${#bfd_down_list[@]}") + """
+            fi
+            echo "decision"
+        done
+        echo "$FAIL_COUNT $STUCK_COUNT"
+    """, STATE=state)
 
 
 def rules(present):
@@ -114,11 +141,16 @@ class Decisions(unittest.TestCase):
     def test_incomplete_sample_is_not_all_down(self):
         self.assertNotEqual(health(state="partial"), "1 0 2")
 
+    def test_unknown_samples_do_not_enter_health_mutation(self):
+        for state in ("timeout", "partial"):
+            self.assertEqual(repeated_samples(state), "0 0")
+        self.assertEqual(repeated_samples("complete").count("decision"), 5)
+
     def test_bare_host_route(self):
         self.assertEqual(health(prefix="192.0.2.10"), "1 1 1")
 
     def test_route_match_is_exact(self):
-        self.assertEqual(health(prefix="1192.0.2.10/32"), "0 1 1")
+        self.assertEqual(health(prefix="192.0.2.10/32", target="92.0.2.10"), "0 1 1")
         self.assertEqual(health(prefix="192.0.2.10/31"), "0 1 1")
 
     def test_reload_master(self):
