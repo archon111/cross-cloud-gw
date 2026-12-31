@@ -549,7 +549,9 @@ def main():
         from policy import PolicyLab
         lab_type = PolicyLab
     for version in (2, 3):
-        with tempfile.TemporaryDirectory(prefix="gwlab-", dir="/run") as tmp:
+        # Keepalived executes its private notification scripts. Some runners
+        # mount /run noexec. Install disposable lab copies under /opt.
+        with tempfile.TemporaryDirectory(prefix="gwlab-", dir="/opt") as tmp:
             lab = lab_type(Path(tmp), version, args.scenario, results)
             try:
                 lab.exercise()
