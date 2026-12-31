@@ -119,10 +119,7 @@ apply() {
     cleanup_policy_rules
     ip route flush table "${TABLE_TRI_FWD:-200}" 2>/dev/null || true
 
-    echo 1 > /proc/sys/net/ipv4/conf/"$BUSINESS_IF"/proxy_arp
     read_remote_ips
-
-    proxy_neigh_batch replace
 
     local pref="${PREF_START:-1000}" ip
     {
@@ -138,6 +135,9 @@ apply() {
     install_gre_input_guard
     install_fwd_guard
 
+    # Publish the new entry only once forwarding and ingress policy exist.
+    echo 1 > /proc/sys/net/ipv4/conf/"$BUSINESS_IF"/proxy_arp
+    proxy_neigh_batch replace
     garp_or_defer
 }
 

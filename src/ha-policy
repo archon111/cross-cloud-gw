@@ -10,7 +10,7 @@ ha_now() {
 }
 
 ha_config() {
-    : "${HA_FAILBACK_MODE:=delayed}" "${HA_FAILBACK_DELAY_SEC:=60}" "${HA_DOWN_HOLD_MS:=600}"
+    : "${HA_FAILBACK_MODE:=delayed}" "${HA_FAILBACK_DELAY_SEC:=60}" "${HA_DOWN_HOLD_MS:=400}"
     : "${HA_VRRP_VERSION:=2}"
     [[ $HA_ROLE == MASTER || $HA_ROLE == BACKUP ]] &&
         [[ $HA_PRIORITY =~ ^[1-9][0-9]{0,2}$ ]] && (( HA_PRIORITY < 255 )) &&

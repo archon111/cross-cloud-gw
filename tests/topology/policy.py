@@ -124,6 +124,19 @@ esac
         wait_for("intra repaired", lambda: "intra=1" in self.file("x2", "decision"))
         self.record("missing gre-intra fenced both forwarded paths")
 
+    def stable_reply(self, after):
+        # The proxy can become visible before the first GARP arrives at
+        # the client. Count the entire gap, including that interval.
+        def recovered():
+            rows = [(t, seq) for t, seq in self.replies("x") if t > after]
+            return len(rows) >= 6 and rows[-1][1] - rows[-6][1] == 5
+        wait_for("six consecutive replies", recovered, 6)
+        rows = [(t, seq) for t, seq in self.replies("x") if t > after]
+        for i in range(len(rows) - 5):
+            if rows[i + 5][1] - rows[i][1] == 5:
+                return rows[i][0]
+        raise AssertionError("no stable replies")
+
     def exercise(self):
         self.build()
         wait_for("initial proxy owners", lambda: self.owner("x1") and self.owner("y1"), 18)
@@ -154,8 +167,7 @@ esac
         wait_for("confirmed dual loss", lambda: "priority=100" in self.file("x1", "decision"), 7)
         confirmed = time.time()
         wait_for("new X2 owner", lambda: self.owner("x2"), 9)
-        wait_for("client recovery", lambda: len([t for t, _ in self.replies("x") if t > injected]) >= 6)
-        first = next(t for t, _ in self.replies("x") if t > injected)
+        first = self.stable_reply(injected)
         wait_for("X2 incumbent", lambda: "role=master" in self.file("x2", "decision"))
         self.ping("y")
         self.record("dual failure takeover", confirmed_s=round(confirmed-start, 3),
@@ -185,10 +197,15 @@ esac
         if mode == "manual":
             self.hold("x2", 5)
             self.record("manual failback held")
+            second = time.time()
             for y in ("y1", "y2"):
                 self.block("x2", y, True)
+            second_injected = time.time()
             wait_for("emergency return during manual mode", lambda: self.owner("x1"), 9)
-            self.record("emergency takeover independent of manual mode")
+            reverse = self.stable_reply(second_injected) - second
+            self.record("emergency takeover independent of manual mode", recovery_s=round(reverse, 3))
+            if reverse > 5:
+                raise AssertionError(f"reverse dual path recovery took {reverse:.3f}s")
         else:
             if mode == "delayed":
                 self.hold("x2", 0.9)
@@ -203,6 +220,7 @@ esac
             if mode == "delayed" and eligible < 2.8:
                 raise AssertionError("delay did not reset on flap")
             wait_for("X1 failback", lambda: self.owner("x1"), 9)
+            self.stable_reply(time.time())
             self.record("automatic failback", eligible_s=round(eligible, 3),
                         failback_s=round(time.monotonic()-restored, 3))
         self.ping("x")

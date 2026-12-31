@@ -550,8 +550,9 @@ def main():
         lab_type = PolicyLab
     for version in (2, 3):
         # Keepalived executes its private notification scripts. Some runners
-        # mount /run noexec. Install disposable lab copies under /opt.
-        with tempfile.TemporaryDirectory(prefix="gwlab-", dir="/opt") as tmp:
+        # mount /run noexec or make /opt writable by a non-root account.
+        # Use a private root-owned tree with Keepalived script security enabled.
+        with tempfile.TemporaryDirectory(prefix="gwlab-", dir="/root") as tmp:
             lab = lab_type(Path(tmp), version, args.scenario, results)
             try:
                 lab.exercise()
