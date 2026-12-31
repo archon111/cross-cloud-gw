@@ -31,6 +31,7 @@ Source18:       cross-cloud-gw-backup.service
 Source19:       check-gre.service
 Source20:       cleanup
 Source21:       keepalived-after-check-gre.conf
+Source22:       ha-policy
 
 BuildArch:      noarch
 Requires:       iptables, iproute, kmod, procps-ng, systemd, keepalived, iputils, conntrack-tools, bird
@@ -63,6 +64,7 @@ install -m 0755 %{SOURCE7} %{buildroot}%{optdir}/lib/ha
 install -m 0755 %{SOURCE8} %{buildroot}%{optdir}/lib/bird
 install -m 0755 %{SOURCE9} %{buildroot}%{optdir}/lib/status
 install -m 0755 %{SOURCE20} %{buildroot}%{optdir}/lib/cleanup
+install -m 0755 %{SOURCE22} %{buildroot}%{optdir}/lib/ha-policy
 
 ln -sf %{optdir}/bin/cross-cloud-gw %{buildroot}%{bindir}/cross-cloud-gw
 ln -sf %{optdir}/bin/install-bird %{buildroot}%{bindir}/install-bird
@@ -94,6 +96,7 @@ install -m 0644 %{SOURCE21} %{buildroot}%{_sysconfdir}/systemd/system/keepalived
 %{optdir}/lib/bird
 %{optdir}/lib/status
 %{optdir}/lib/cleanup
+%{optdir}/lib/ha-policy
 %{bindir}/cross-cloud-gw
 %{bindir}/install-bird
 %{bindir}/check_gre_loop
@@ -169,8 +172,11 @@ fi
 
 # 6) 重新生成 keepalived.conf（新权重/preempt_delay）并平滑重载
 if [ -f "$CFG/ha.conf" ] && grep -q '^HA_PEER_MGMT_IP="..*"' "$CFG/ha.conf"; then
-    /opt/cross-cloud-gw/bin/cross-cloud-gw --setup-ha >/dev/null 2>&1 || :
-    systemctl reload keepalived >/dev/null 2>&1 || systemctl try-restart keepalived >/dev/null 2>&1 || :
+    if /opt/cross-cloud-gw/bin/cross-cloud-gw --setup-ha; then
+        systemctl reload keepalived >/dev/null 2>&1 || systemctl try-restart keepalived >/dev/null 2>&1 || :
+    else
+        echo "WARNING: HA config failed validation; Keepalived was not reloaded" >&2
+    fi
 fi
 
 # 7) 数据面按当前角色收敛；FAULT 态（两个单元都没起）的备机也要收敛；

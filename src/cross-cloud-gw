@@ -13,6 +13,14 @@ cmd_apply() {
     read_remote_ips
     log "Applying configuration (MASTER mode)..."
 
+    # Keep the running tunnels and BFD sessions on a warm takeover.
+    if [[ -s /run/gre-health/role ]] && grep -qx master /run/gre-health/role &&
+       bird_is_enabled && systemctl is-active --quiet bird &&
+       ip route show table "$TABLE_ID" 2>/dev/null | grep -q .; then
+        "$NET" apply
+        return $?
+    fi
+
     cleanup_policy_rules
     ip route flush table "${TABLE_TRI_FWD:-200}" 2>/dev/null || true
 
@@ -87,15 +95,13 @@ cmd_standby() {
     ip route flush table "${TABLE_TRI_FWD:-200}" 2>/dev/null || true
 
     # 备机预建跨云隧道（含 intra），接管时无需重建
-    "$TUNNEL" setup
-
-    if bird_is_enabled; then
-        # 备机同样跑 BIRD/BFD：对端因此有到本侧备机的备用路由，
-        # 主隧道故障时回程不必依赖 intra 二次绕行。
-        log "  [BIRD] Standby: bringing up BIRD (smooth reload)"
-        "$BIRD" setup
+    if [[ -s /run/gre-health/role ]] && bird_is_enabled &&
+       systemctl is-active --quiet bird && ip link show "${INTRA_TUN_NAME:-gre-intra}" >/dev/null 2>&1; then
+        "$NET" standby
+        return $?
     fi
-
+    "$TUNNEL" setup
+    if bird_is_enabled; then "$BIRD" setup; fi
     "$NET" standby
 }
 

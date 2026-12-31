@@ -1,8 +1,8 @@
-name: HA P0 regression
+name: HA P1 regression
 
 on:
   push:
-    branches: [fix/ha-p0]
+    branches: [fix/ha-p1]
   workflow_dispatch:
 
 permissions:
@@ -30,14 +30,14 @@ jobs:
             fi
           done
       - name: Exercise production decisions with controlled command output
-        run: python3 tests/unit/test_decisions.py
+        run: python3 -B -m unittest discover -s tests/unit -v
 
   network:
     name: network / ${{ matrix.scenario }}
     strategy:
       fail-fast: false
       matrix:
-        scenario: [alternate-first, direct-first, late-prefix]
+        scenario: [alternate-first, direct-first, late-prefix, policy-manual, policy-delayed, policy-immediate]
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:

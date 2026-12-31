@@ -4,17 +4,59 @@ source "$(dirname "$0")/utils"
 setup() {
     load_config
     load_ha_config
-    log "Generating keepalived.conf..."
-    mkdir -p "$(dirname "$KEEPALIVED_CONF")"
-    sed -e "s|@HA_ROLE@|${HA_ROLE}|g" \
-        -e "s|@HA_PRIORITY@|${HA_PRIORITY}|g" \
-        -e "s|@HA_VRRP_ID@|${HA_VRRP_ID}|g" \
-        -e "s|@HA_AUTH_PASS@|${HA_AUTH_PASS}|g" \
-        -e "s|@LOCAL_MGMT_IP@|${LOCAL_MGMT_IP}|g" \
-        -e "s|@HA_PEER_MGMT_IP@|${HA_PEER_MGMT_IP}|g" \
-        -e "s|@BINDIR@|${BASE_DIR}/bin|g" \
-        "$KEEPALIVED_TEMPLATE" > "$KEEPALIVED_CONF"
-    chmod 644 "$KEEPALIVED_CONF"
+    source "$LIB_DIR/ha-policy"
+    ha_config || { log "ERROR: invalid HA policy"; return 1; }
+    local tmp line advert=1
+    [[ $HA_VRRP_VERSION == 3 ]] && advert=0.5
+    mkdir -p "$(dirname "$KEEPALIVED_CONF")" /run/gre-health || return 1
+    tmp=$(mktemp "$KEEPALIVED_CONF.XXXXXX") || return 1
+    while IFS= read -r line; do
+        case "$line" in
+            *'@POLICY@'*)
+                [[ ${BIRD_ENABLED:-no} == yes ]] || continue
+                cat <<EOF
+track_file gw_priority {
+    file /run/gre-health/priority
+    weight 1
+    init_file -254
+}
+vrrp_script gw_fresh {
+    script "$LIB_DIR/ha-policy fresh"
+    interval 1
+    timeout 1
+    init_fail
+}
+EOF
+                ;;
+            *'@TRACK@'*)
+                [[ ${BIRD_ENABLED:-no} == yes ]] || continue
+                printf '    track_file {\n        gw_priority\n    }\n'
+                printf '    track_script {\n        gw_fresh\n    }\n'
+                ;;
+            *'@AUTH@'*)
+                if [[ $HA_VRRP_VERSION == 2 && -n ${HA_AUTH_PASS:-} ]]; then
+                    printf '    authentication {\n        auth_type PASS\n        auth_pass %s\n    }\n' "$HA_AUTH_PASS"
+                fi
+                ;;
+            *)
+                line=${line//@CEN_IF@/${CEN_IF:-eth0}}
+                line=${line//@BUSINESS_IF@/$BUSINESS_IF}
+                line=${line//@HA_VRRP_VERSION@/$HA_VRRP_VERSION}
+                line=${line//@ADVERT@/$advert}
+                line=${line//@HA_PRIORITY@/$HA_PRIORITY}
+                line=${line//@HA_VRRP_ID@/$HA_VRRP_ID}
+                line=${line//@LOCAL_MGMT_IP@/$LOCAL_MGMT_IP}
+                line=${line//@HA_PEER_MGMT_IP@/$HA_PEER_MGMT_IP}
+                printf '%s\n' "${line//@BINDIR@/$BASE_DIR/bin}"
+                ;;
+        esac
+    done < "$KEEPALIVED_TEMPLATE" > "$tmp" || { rm -f "$tmp"; return 1; }
+    if ! keepalived -t -f "$tmp"; then
+        log "ERROR: candidate Keepalived configuration rejected; previous file unchanged"
+        rm -f "$tmp"
+        return 1
+    fi
+    mv -f "$tmp" "$KEEPALIVED_CONF"
 }
 status() {
     if systemctl is-active --quiet keepalived 2>/dev/null; then

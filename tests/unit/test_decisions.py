@@ -174,10 +174,10 @@ class Decisions(unittest.TestCase):
         self.assertIn("via 169.254.99.1 dev gre-intra table 200", batch)
 
     def test_missing_intra_fence(self):
-        count = rules("no").count("pref 2005 ")
-        if count == 0 and os.environ.get("HA_STRICT") != "1":
-            self.skipTest("XFAIL on 2b7f8fb: missing intra removes both fences")
-        self.assertEqual(count, 2)
+        batch = rules("no")
+        for name in ("grea", "greb"):
+            self.assertIn(f"pref 2005 iif {name} to 192.0.2.0/27 blackhole", batch)
+        self.assertNotIn("route replace default", batch)
 
 
 if __name__ == "__main__":

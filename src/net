@@ -161,47 +161,34 @@ standby() {
         done
     } | ip -force -batch - 2>/dev/null || true
 
-    # 1. intra 判定（与 tunnel:intranet_setup 的端点推导保持一致；开机最多重试 3 次）
-    local intra_if="${INTRA_TUN_NAME:-gre-intra}" tri_local tri_peer _i intra_ok=0
+    # Install the fence before trying to use the handoff path.
+    local intra_if="${INTRA_TUN_NAME:-gre-intra}" tri_peer intra_ok=0 entry tun_name
     local p_intra="${PEER_INTRA_IP:-${HA_PEER_MGMT_IP:-}}"
-    for _i in 1 2 3; do
-        if [[ -n "$p_intra" ]] && ip link show "$intra_if" >/dev/null 2>&1; then
-            intra_ok=1
-            break
-        fi
-        sleep 1
-    done
-
-    tri_local="${INTRA_TUN_LOCAL:-}"; tri_peer="${INTRA_TUN_PEER:-}"
-    if [[ -z "$tri_local" || -z "$tri_peer" ]]; then
-        # Hairpin tunnel inner /30: link-local per RFC 3927; MASTER=.1, BACKUP=.2
-        if [[ "${HA_ROLE:-}" == "BACKUP" ]]; then tri_local=169.254.99.2; tri_peer=169.254.99.1
-        else tri_local=169.254.99.1; tri_peer=169.254.99.2; fi
+    if [[ -n "$p_intra" ]] && ip link show "$intra_if" >/dev/null 2>&1; then
+        intra_ok=1
     fi
-
-    if [[ $intra_ok -eq 1 ]]; then
-        log "  [Standby] Triangular Routing via ${intra_if} -> ${tri_peer}"
-        local entry tun_name
-        {
-            for entry in "${REMOTE_GWS[@]}"; do
-                IFS=':' read -r _ _ _ _ name <<< "$entry"
-                tun_name="${TUNNEL_PREFIX:-gre}${name}"
-                ip link show "$tun_name" >/dev/null 2>&1 || continue
-                if [[ -n "${BUSINESS_CIDR:-}" ]]; then
-                    printf 'rule add pref %s iif %s to %s lookup %s\n' \
-                        "${PREF_TRIANGULAR:-2000}" "$tun_name" "$BUSINESS_CIDR" "${TABLE_TRI_FWD:-200}"
-                    # 兜底围栏：table 200 查不到时不允许穿透到 main 从 eth1 直发
-                    printf 'rule add pref 2005 iif %s to %s blackhole\n' "$tun_name" "$BUSINESS_CIDR"
-                else
-                    printf 'rule add pref %s iif %s lookup %s\n' \
-                        "${PREF_TRIANGULAR:-2000}" "$tun_name" "${TABLE_TRI_FWD:-200}"
-                fi
-            done
+    tri_peer="${INTRA_TUN_PEER:-}"
+    if [[ -z "${INTRA_TUN_LOCAL:-}" || -z "$tri_peer" ]]; then
+        if [[ "${HA_ROLE:-}" == "BACKUP" ]]; then tri_peer=169.254.99.1; else tri_peer=169.254.99.2; fi
+    fi
+    {
+        for entry in "${REMOTE_GWS[@]}"; do
+            IFS=':' read -r _ _ _ _ name <<< "$entry"
+            tun_name="${TUNNEL_PREFIX:-gre}${name}"
+            ip link show "$tun_name" >/dev/null 2>&1 || continue
+            if [[ -n "${BUSINESS_CIDR:-}" ]]; then
+                printf 'rule add pref 2005 iif %s to %s blackhole\n' "$tun_name" "$BUSINESS_CIDR"
+                printf 'rule add pref %s iif %s to %s lookup %s\n' \
+                    "${PREF_TRIANGULAR:-2000}" "$tun_name" "$BUSINESS_CIDR" "${TABLE_TRI_FWD:-200}"
+            else
+                printf 'rule add pref %s iif %s lookup %s\n' \
+                    "${PREF_TRIANGULAR:-2000}" "$tun_name" "${TABLE_TRI_FWD:-200}"
+            fi
+        done
+        if [[ $intra_ok -eq 1 ]]; then
             printf 'route replace default via %s dev %s table %s\n' "$tri_peer" "$intra_if" "${TABLE_TRI_FWD:-200}"
-        } | ip -force -batch -
-    else
-        log "  [Standby] CRITICAL: ${intra_if} missing or intra peer empty; no hand-off path"
-    fi
+        fi
+    } | ip -force -batch - || intra_ok=0
 
     ensure_iptables_rule filter FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
     install_mss_clamp

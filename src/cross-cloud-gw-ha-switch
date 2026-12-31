@@ -2,18 +2,25 @@
 export LOG_NAME="ha-switch"
 source "/opt/cross-cloud-gw/lib/utils"
 case "${1:-}" in
+    master|backup|fault|stop)
+        mkdir -p /run/gre-health || exit 1
+        printf '%s\n' "$1" > /run/gre-health/role.$$ &&
+            mv -f /run/gre-health/role.$$ /run/gre-health/role || exit 1
+        ;;
+esac
+case "${1:-}" in
     master)
         systemctl stop "$BACKUP_SERVICE" 2>/dev/null || true
         systemctl stop "$MASTER_SERVICE" 2>/dev/null || true
         systemctl start "$MASTER_SERVICE"
         ;;
-    backup|fault)
+    backup|fault|stop)
         systemctl stop "$MASTER_SERVICE" 2>/dev/null || true
         systemctl stop "$BACKUP_SERVICE" 2>/dev/null || true
         systemctl start "$BACKUP_SERVICE"
         ;;
     *)
-        log "Usage: $0 {master|backup|fault}"
+        log "Usage: $0 {master|backup|fault|stop}"
         exit 1
         ;;
 esac

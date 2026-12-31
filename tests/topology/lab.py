@@ -109,7 +109,9 @@ class Lab:
         for node in GWS:
             self.prepare(node)
         # Make link establishment order explicit instead of relying on scheduler timing.
-        if self.scenario != "alternate-first":
+        if self.scenario.startswith("policy-"):
+            pass
+        elif self.scenario != "alternate-first":
             self.block("x1", "y2", True)
             self.block("x2", "y1", True)
         else:
@@ -118,6 +120,9 @@ class Lab:
             d = self.root / node
             self.service(node, "bird", "bird", "-d", "-c", d / "bird.conf",
                          "-s", d / "bird.ctl", "-P", d / "bird.pid")
+        self.start_election()
+
+    def start_election(self):
         for node in GWS:
             d = self.root / node
             self.service(node, "keepalived", "keepalived", "-n", "-l", "-P",
@@ -171,6 +176,8 @@ class Lab:
         (d / "generate").write_text(setup)
         self.ns(node, "bash", d / "generate")
         self.ns(node, "bird", "-p", "-c", d / "bird.conf")
+        if self.scenario.startswith("policy-"):
+            return
         # Use a lab-only VIP for role observation. The adapter below applies
         # src/net after election; no production systemd notifications are tested.
         interval = "1" if self.version == 2 else "0.5"
@@ -281,7 +288,7 @@ vrrp_instance VI_GRE {{
 
     def bfd_states(self, node):
         return {row[1]: row[2] for line in self.sessions(node).splitlines()
-                if len(row := line.split()) >= 3 and row[1].startswith("gre")}
+                if len(row := line.split()) >= 3 and row[1].startswith("gre") and row[1] != "gre-intra"}
 
     def converged(self, blocked=()):
         self.check_services()
@@ -529,16 +536,21 @@ vrrp_instance VI_GRE {{
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("scenario", choices=("alternate-first", "direct-first", "late-prefix"))
+    parser.add_argument("scenario", choices=("alternate-first", "direct-first", "late-prefix",
+                                            "policy-manual", "policy-delayed", "policy-immediate"))
     args = parser.parse_args()
     if os.geteuid() or os.environ.get("GATEWAY_LAB") != "disposable":
         raise SystemExit("Requires root in a disposable test VM with GATEWAY_LAB=disposable")
     OUT.mkdir(exist_ok=True)
     results = []
     failed = False
+    lab_type = Lab
+    if args.scenario.startswith("policy-"):
+        from policy import PolicyLab
+        lab_type = PolicyLab
     for version in (2, 3):
-        with tempfile.TemporaryDirectory(prefix="gwlab-") as tmp:
-            lab = Lab(Path(tmp), version, args.scenario, results)
+        with tempfile.TemporaryDirectory(prefix="gwlab-", dir="/run") as tmp:
+            lab = lab_type(Path(tmp), version, args.scenario, results)
             try:
                 lab.exercise()
             except Exception as exc:

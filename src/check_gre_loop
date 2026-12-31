@@ -18,6 +18,26 @@ if [[ ${#REMOTE_GWS[@]} -eq 0 ]]; then log "ERROR: REMOTE_GWS empty"; exit 1; fi
 mkdir -p "$(dirname "$STATUS_FILE")"
 USE_BIRD=0
 [[ "${BIRD_ENABLED:-no}" == "yes" ]] && command -v birdc >/dev/null 2>&1 && USE_BIRD=1
+ha_policy=0
+if [[ $USE_BIRD -eq 1 && -f $HA_FILE ]]; then
+    load_ha_config
+    if [[ -n ${HA_ROLE:-} && -n ${HA_PEER_MGMT_IP:-} ]]; then
+        source "$LIB_DIR/ha-policy"
+        ha_config || { log "ERROR: invalid HA policy"; exit 1; }
+        ha_policy=1
+        CHECK_INTERVAL=0.12
+        next_check=0
+        # A cold node cannot win VRRP until it has routes. Prepare tunnels
+        # independently of the role notification to avoid a startup cycle.
+        for entry in "${REMOTE_GWS[@]}"; do
+            if ! ip link show "${TUNNEL_PREFIX:-gre}${entry##*:}" >/dev/null 2>&1; then
+                "$LIB_DIR/tunnel" setup || exit 1
+                "$LIB_DIR/bird" setup || exit 1
+                break
+            fi
+        done
+    fi
+fi
 
 is_master() { systemctl is-active --quiet "$MASTER_SERVICE" 2>/dev/null; }
 
@@ -36,7 +56,7 @@ while true; do
     up_now=${up_now:-0}
     if [[ $((up_now - START_UPTIME)) -lt ${WARMUP:-3} ]]; then
         # 预热窗内不做判定：BIRD 尚未装表，判定必然失败（开机必掉一次权重）
-        [[ -f "$STATUS_FILE" ]] || touch "$STATUS_FILE"
+        if (( !ha_policy )); then [[ -f "$STATUS_FILE" ]] || touch "$STATUS_FILE"; fi
         sleep "$CHECK_INTERVAL"
         continue
     fi
@@ -79,7 +99,10 @@ while true; do
             esac
         done
 
-        # BFD 卡死探测：只在存在 BFD Down 的隧道时做，且每轮最多 1 次 ping（轮询下标）
+        # BFD 卡死探测与角色发布分开，避免 ping 或重启阻塞选举。
+        if [[ ${ha_policy:-0} == 1 ]]; then
+            ha_tick || log "ERROR: cannot publish HA decision"
+        fi
         if [[ $any_bfd_up -eq 0 ]]; then
             # An absent kernel table is normal when every BFD peer is down.
             sample_unknown=$unknown_peers
@@ -92,13 +115,37 @@ while true; do
             if (( UNKNOWN_COUNT % 30 == 1 )); then
                 log "WARN: incomplete BFD or route sample; retaining previous health"
                 if systemctl is-failed --quiet bird 2>/dev/null; then
-                    systemctl start bird 2>/dev/null || true
+                    systemctl --no-block start bird 2>/dev/null || true
                 fi
             fi
             sleep "$CHECK_INTERVAL"
             continue
         fi
         UNKNOWN_COUNT=0
+        if [[ ${ha_policy:-0} == 1 ]]; then
+            # Health file is retained for status consumers only. Keepalived
+            # reads the numeric priority. Never flush the table on a flap.
+            if (( now_ms >= next_check )); then
+                next_check=$((now_ms + 1000))
+                if (( any_bfd_up && routes_ok )); then
+                    [[ -f $STATUS_FILE ]] || touch "$STATUS_FILE"
+                    if [[ -f $PENDING_FILE ]] && is_master; then
+                        rm -f "$PENDING_FILE"
+                        "$LIB_DIR/net" garp >/dev/null 2>&1 &
+                    fi
+                else
+                    rm -f "$STATUS_FILE"
+                fi
+                if [[ $last_role != master ]] && systemctl is-failed --quiet "$BACKUP_SERVICE" 2>/dev/null &&
+                   ip link show "${INTRA_TUN_NAME:-gre-intra}" >/dev/null 2>&1 &&
+                   (( now_ms >= ${next_retry:-0} )); then
+                    next_retry=$((now_ms + 60000))
+                    systemctl --no-block restart "$BACKUP_SERVICE" 2>/dev/null || true
+                fi
+            fi
+            sleep "$CHECK_INTERVAL"
+            continue
+        fi
         if [[ ${#bfd_down_list[@]} -gt 0 ]]; then
             rr=$(( PING_RR % ${#bfd_down_list[@]} ))
             PING_RR=$(( PING_RR + 1 ))

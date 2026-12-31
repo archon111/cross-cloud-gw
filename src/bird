@@ -58,7 +58,18 @@ setup() {
     done
     chmod 644 "$tmp" && mv -f "$tmp" "$BIRD_ROUTES" || return 1
     
-    sed "s|@TABLE_ID@|${TABLE_ID}|g" "$BIRD_TEMPLATE" > "$BIRD_CONF"
+    local intra_bfd="" intra_peer
+    if [[ -f "$HA_FILE" ]]; then
+        load_ha_config
+        if [[ -n "${HA_PEER_MGMT_IP:-}" && -n "${HA_ROLE:-}" ]]; then
+            intra_peer=${INTRA_TUN_PEER:-}
+            if [[ -z ${INTRA_TUN_LOCAL:-} || -z $intra_peer ]]; then
+                if [[ $HA_ROLE == BACKUP ]]; then intra_peer=169.254.99.1; else intra_peer=169.254.99.2; fi
+            fi
+            intra_bfd="neighbor $intra_peer dev \"${INTRA_TUN_NAME:-gre-intra}\";"
+        fi
+    fi
+    sed -e "s|@TABLE_ID@|${TABLE_ID}|g" -e "s|@INTRA_BFD@|$intra_bfd|g" "$BIRD_TEMPLATE" > "$BIRD_CONF" || return 1
 
     # 优先平滑重载：configure 会重新解析 include 的 routes.conf，
     # 不掉 BFD 会话、不中断转发；只有 birdc 不可用才硬重启。

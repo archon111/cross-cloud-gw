@@ -117,6 +117,10 @@ echo ""
 
 # 6. Health Status
 echo "--- Health ---"
+if [[ -s /run/gre-health/decision ]]; then
+    echo "  Last HA sample: $(cat /run/gre-health/decision)"
+    echo "  Updated: $(stat -c %y /run/gre-health/sample 2>/dev/null || echo unknown)"
+fi
 if [[ -f "/run/gre-health/healthy" ]]; then
     echo "  /run/gre-health/healthy: exists"
 else

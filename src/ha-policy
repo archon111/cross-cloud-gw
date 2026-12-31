@@ -1,0 +1,133 @@
+#!/bin/bash
+# Sourced by check_gre_loop. The "fresh" entry point is a local Keepalived
+# guard against a stopped or stalled health loop. No peer status protocol.
+HA_RUN=/run/gre-health
+
+ha_now() {
+    local seconds fraction
+    IFS='. ' read -r seconds fraction _ < /proc/uptime || return 1
+    now_ms=$((10#$seconds * 1000 + 10#$fraction * 10))
+}
+
+ha_config() {
+    : "${HA_FAILBACK_MODE:=delayed}" "${HA_FAILBACK_DELAY_SEC:=60}" "${HA_DOWN_HOLD_MS:=600}"
+    : "${HA_VRRP_VERSION:=2}"
+    [[ $HA_ROLE == MASTER || $HA_ROLE == BACKUP ]] &&
+        [[ $HA_PRIORITY =~ ^[1-9][0-9]{0,2}$ ]] && (( HA_PRIORITY < 255 )) &&
+        [[ $HA_VRRP_VERSION == 2 || $HA_VRRP_VERSION == 3 ]] &&
+        [[ $HA_FAILBACK_MODE =~ ^(manual|delayed|immediate)$ ]] &&
+        [[ $HA_FAILBACK_DELAY_SEC =~ ^(0|[1-9][0-9]{0,5})$ ]] &&
+        [[ $HA_DOWN_HOLD_MS =~ ^[1-9][0-9]{0,4}$ ]]
+}
+
+# Ordered priorities: plan > incumbent > ready peer > failed incumbent.
+# A blocked standby enters FAULT, so a lost advertisement cannot promote it.
+ha_decide() {
+    local now=$1 role=$2 paths=$3 ready=$4 intra=$5
+    if [[ $role != "${last_role:-}" ]] || (( now - ${last_sample:-now} > 1000 )); then
+        down_since=
+        full_since=
+    fi
+    last_role=$role
+    last_sample=$now
+    if [[ $role == master ]]; then
+        full_since=
+        if (( paths == 0 )); then
+            : "${down_since:=$now}"
+            if (( now - down_since >= HA_DOWN_HOLD_MS )); then
+                target=100
+            elif [[ ${target:-} != 100 ]]; then
+                target=180
+            fi
+        else
+            down_since=
+            # Never originate a demotion from missing/unknown samples.
+            if (( paths > 0 )) || [[ ${target:-} != 100 ]]; then target=180; fi
+        fi
+        return 0
+    fi
+    down_since=
+    if (( paths < 1 || !ready )); then
+        full_since=
+        target=blocked
+        return 0
+    fi
+    target=$((120 + HA_PRIORITY / 5))
+    if [[ $HA_ROLE != MASTER || $HA_FAILBACK_MODE == manual ]] || (( paths != 2 || !intra )); then
+        full_since=
+        return 0
+    fi
+    : "${full_since:=$now}"
+    if [[ $HA_FAILBACK_MODE == immediate ]] || (( now - full_since >= HA_FAILBACK_DELAY_SEC * 1000 )); then
+        target=220
+    fi
+}
+
+ha_write() {
+    local file=$1 value=$2
+    printf '%s\n' "$value" > "$file.$$" && mv -f "$file.$$" "$file"
+}
+
+ha_tick() {
+    local role=fault paths=0 intra=0 ready=0 state line entry name rtun dev dest via hop label out
+    local delta old event missing=0
+    local -A live=() covered=()
+    if [[ -s $HA_RUN/role ]]; then read -r role < "$HA_RUN/role"; fi
+    for entry in "${REMOTE_GWS[@]}"; do
+        IFS=: read -r _ _ rtun _ name <<< "$entry"
+        dev="${TUNNEL_PREFIX:-gre}$name"
+        state=$(awk -v p="$rtun" -v d="$dev" '$1 == p && $2 == d {print $3}' <<< "$bfd_out")
+        case "$state" in
+            Up) live["$dev"]=$rtun; paths=$((paths + 1)) ;;
+            Down|AdminDown) ;;
+            *) missing=1 ;;
+        esac
+    done
+    if (( missing && paths == 0 )); then paths=-1; fi
+    if awk -v d="${INTRA_TUN_NAME:-gre-intra}" '$2 == d && $3 == "Up" {ok=1} END {exit !ok}' <<< "$bfd_out"; then
+        intra=1
+    fi
+    # A route via a dead tunnel cannot qualify a standby, even if its /32 exists.
+    while read -r dest via hop label out _; do
+        if [[ $via == via && $label == dev && -n $out && ${live[$out]:-} == "$hop" ]]; then
+            covered["${dest%/32}"]=1
+        fi
+    done <<< "${tbl_dump:-}"
+    if (( routes_ok && paths > 0 )) && ip -o link show dev "$BUSINESS_IF" | grep -q 'LOWER_UP'; then
+        ready=1
+        for dest in "${REMOTE_IPS[@]}"; do
+            [[ -n ${covered[${dest%/32}]:-} ]] || ready=0
+        done
+    fi
+    ha_now || return 1
+    ha_decide "$now_ms" "$role" "$paths" "$ready" "$intra"
+    delta=-254
+    [[ $target == blocked ]] || delta=$((target - HA_PRIORITY))
+    old=
+    if [[ -s $HA_RUN/priority ]]; then read -r old < "$HA_RUN/priority"; fi
+    if [[ $delta != "$old" ]]; then
+        ha_write "$HA_RUN/priority" "$delta" || return 1
+    fi
+    ha_write "$HA_RUN/sample" "$now_ms" || return 1
+    case $paths in
+        -1) event="WARN UNKNOWN" ;;
+         0) event="CRITICAL NO_CROSS_CLOUD_PATH" ;;
+         1) event="WARN REDUNDANCY_LOST" ;;
+         *) event="CROSS_CLOUD_OK" ;;
+    esac
+    line="$event role=$role paths=$paths/${#REMOTE_GWS[@]} ready=$ready intra=$intra priority=$target failback=$HA_FAILBACK_MODE"
+    if [[ $line != "${last_event:-}" ]]; then
+        log "$line"
+        ha_write "$HA_RUN/decision" "$line"
+        last_event=$line
+    fi
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    [[ ${1:-} == fresh ]] || exit 2
+    if [[ -s $HA_RUN/role ]] && read -r role < "$HA_RUN/role" && [[ $role == master ]]; then
+        exit 0
+    fi
+    ha_now && read -r stamp < "$HA_RUN/sample" && [[ $stamp =~ ^[0-9]+$ ]] &&
+        (( now_ms >= stamp && now_ms - stamp <= 1500 ))
+fi
