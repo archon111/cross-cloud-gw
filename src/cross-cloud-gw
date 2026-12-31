@@ -66,21 +66,13 @@ cmd_apply() {
     fi
 
     log "Verifying route injection..."
+    # BIRD exports one winning path per host, not one per interface.
+    local routes ip
+    routes=$(ip route show table "$TABLE_ID" 2>/dev/null | awk '{sub(/\/32$/, "", $1); print $1}')
     for ip in "${REMOTE_IPS[@]}"; do
-        local prefix="$ip"
-        [[ "$prefix" != *"/"* ]] && prefix="${ip}/32"
-
-        for entry in "${REMOTE_GWS[@]}"; do
-            IFS=':' read -r _ _ rtun metric name <<< "$entry"
-            local tun_name="${TUNNEL_PREFIX:-gre}${name}"
-
-            if ip link show "$tun_name" 2>/dev/null | grep -q "UP"; then
-                if ! ip route show table "$TABLE_ID" 2>/dev/null | grep -qE "^${prefix} .* dev ${tun_name}"; then
-                    # 只告警不写入：table 100 的唯一写者是 BIRD
-                    log "WARN: route ${prefix} via ${tun_name} (metric ${metric}) missing; left to BIRD"
-                fi
-            fi
-        done
+        if ! grep -Fxq -- "${ip%/32}" <<< "$routes"; then
+            log "WARN: route ${ip%/32}/32 missing from table $TABLE_ID"
+        fi
     done
 
     # 路由稳定后再补一轮 GARP（未就绪则由 net 继续推迟，守护进程会补发）
@@ -107,13 +99,49 @@ cmd_standby() {
     "$NET" standby
 }
 
+runtime_role() {
+    local master=0 backup=0
+    systemctl is-active --quiet "$MASTER_SERVICE" && master=1
+    systemctl is-active --quiet "$BACKUP_SERVICE" && backup=1
+    if (( master && !backup )); then
+        echo MASTER
+    elif (( backup && !master )); then
+        echo BACKUP
+    elif (( !master && !backup )) && [[ ${HA_ENABLED:-} == no && -z ${HA_ROLE:-} ]]; then
+        echo STANDALONE
+    else
+        return 1
+    fi
+}
+
+cmd_reload_ips() {
+    load_config
+    [[ ! -f "$HA_FILE" ]] || load_ha_config
+    local role
+    role=$(runtime_role) || { log "ERROR: no unambiguous active role; refusing IP reload"; return 1; }
+    if [[ ${BIRD_ENABLED:-no} == yes ]]; then
+        bird_is_enabled && "$BIRD" setup || return 1
+    else
+        "$TUNNEL" update-routes || return 1
+    fi
+    systemctl kill --kill-who=main --signal=HUP check-gre.service 2>/dev/null ||
+        log "WARN: check-gre could not reload its IP list"
+    if [[ $(runtime_role) != "$role" ]]; then
+        log "WARN: role changed during IP reload; leaving forwarding to HA"
+        return 1
+    fi
+    # The standby's subnet rules do not depend on individual remote hosts.
+    # Keep table 200 intact and never send a gratuitous ARP on its behalf.
+    [[ $role == BACKUP ]] || "$NET" apply
+}
+
 case "${1:-}" in
     --setup-ha)         "$HA" setup ;;
     --setup-bird)       "$BIRD" install && "$BIRD" setup ;;
     --apply)            cmd_apply ;;
     --standby)          cmd_standby ;;
     --cleanup)          "$CLEANUP" ;;
-    -r|--reload-ips)    load_config; "$NET" apply; bird_is_enabled && "$BIRD" setup ;;
+    -r|--reload-ips)    cmd_reload_ips ;;
     --check-config)     check_config_compatible ;;
     -s|--status)        "$STATUS" ;;
     *) echo "Unknown option: $1"; exit 1 ;;

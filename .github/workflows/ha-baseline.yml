@@ -1,8 +1,8 @@
-name: HA baseline
+name: HA P0 regression
 
 on:
   push:
-    branches: [ci/ha-baseline]
+    branches: [fix/ha-p0]
   workflow_dispatch:
 
 permissions:

@@ -38,14 +38,25 @@ setup() {
     read_remote_ips
     log "Generating BIRD routes.conf..."
     mkdir -p /etc/bird
-    : > "$BIRD_ROUTES"
-    
+    local ip entry rtun metric preference tmp
+    tmp=$(mktemp "${BIRD_ROUTES}.XXXXXX") || return 1
     for ip in "${REMOTE_IPS[@]}"; do
         for entry in "${REMOTE_GWS[@]}"; do
             IFS=':' read -r _ _ rtun metric _ <<< "$entry"
-            echo "route ${ip}/32 via ${rtun} bfd { krt_metric = ${metric}; preference = ${metric}; };" >> "$BIRD_ROUTES"
+            if [[ ! "$metric" =~ ^[0-9]{1,5}$ ]] || (( 10#$metric > 65535 )); then
+                log "ERROR: invalid route metric '$metric' for $rtun"
+                rm -f "$tmp"
+                return 1
+            fi
+            # Lower configured cost wins. BIRD prefers larger preferences.
+            preference=$((65535 - 10#$metric))
+            echo "route ${ip%/32}/32 via ${rtun} bfd { preference = ${preference}; };" >> "$tmp" || {
+                rm -f "$tmp"
+                return 1
+            }
         done
     done
+    chmod 644 "$tmp" && mv -f "$tmp" "$BIRD_ROUTES" || return 1
     
     sed "s|@TABLE_ID@|${TABLE_ID}|g" "$BIRD_TEMPLATE" > "$BIRD_CONF"
 

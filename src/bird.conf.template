@@ -5,7 +5,8 @@ protocol device {
 protocol kernel {
     kernel table @TABLE_ID@;
     scan time 1;
-    metric 0;
+    # Replace the previous next hop in one Linux route slot per prefix.
+    metric 32;
     ipv4 {
         import all;
         export all;

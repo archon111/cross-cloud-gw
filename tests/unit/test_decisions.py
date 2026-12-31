@@ -41,6 +41,7 @@ def health(prefix="192.0.2.10/32", state="Up"):
         ip() { echo "$PREFIX via 169.254.1.2 dev grea"; }
         timeout() {
             if [[ $STATE = timeout ]]; then return 124; fi
+            if [[ $STATE = partial ]]; then echo '169.254.1.2 grea Down'; return; fi
             echo "169.254.1.2 grea $STATE"
             echo '169.254.2.2 greb Down'
         }
@@ -71,26 +72,36 @@ def rules(present):
         "}\nprobe\n", PRESENT=present)
 
 
-def reload(role):
+def reload(role, configured="MASTER", new_role=None):
     return shell("""
         set -- --reload-ips
+        MASTER_SERVICE=master.service
+        BACKUP_SERVICE=backup.service
+        HA_ENABLED=yes
+        BIRD_ENABLED=yes
+        HA_FILE=/nonexistent
         load_config() { :; }
+        load_ha_config() { :; }
+        log() { :; }
+        systemctl() {
+            if [[ $1 = kill ]]; then return 0; fi
+            [[ $1 = is-active ]] || return 1
+            [[ $RUNTIME = BOTH || $RUNTIME = MASTER && ${!#} = master.service ||
+               $RUNTIME = BACKUP && ${!#} = backup.service ]]
+        }
         NET=record_net_call
         record_net_call() { echo "$1"; }
         bird_is_enabled() { return 0; }
         BIRD=record_bird_call
-        record_bird_call() { :; }
-    """ + section("cross-cloud-gw", 'case "${1:-}" in', 'esac') + "esac\n", HA_ROLE=role)
+        record_bird_call() { echo "bird $1"; RUNTIME=$AFTER; }
+        dispatch() {
+    """ + section("cross-cloud-gw", 'cmd_apply() {', 'case "${1:-}" in') +
+        section("cross-cloud-gw", 'case "${1:-}" in', 'esac') +
+        "esac\n}\n(dispatch --reload-ips) || echo refused\n",
+        RUNTIME=role, HA_ROLE=configured, AFTER=new_role or role)
 
 
 class Decisions(unittest.TestCase):
-    def require(self, actual, expected, known_bad, issue):
-        # Only the exact old symptom is an XFAIL. A broken harness or different
-        # result fails normally. No decorators masking unexpected exceptions.
-        if actual == known_bad and os.environ.get("HA_STRICT") != "1":
-            self.skipTest("XFAIL on 2b7f8fb: " + issue)
-        self.assertEqual(actual, expected, issue)
-
     def test_bfd_one_up(self):
         self.assertEqual(health(), "1 1 1")
 
@@ -98,19 +109,30 @@ class Decisions(unittest.TestCase):
         self.assertEqual(health(state="Down"), "1 0 2")
 
     def test_timeout_distinct_from_down(self):
-        actual = health(state="timeout")
-        if actual == "1 0 2" and os.environ.get("HA_STRICT") != "1":
-            self.skipTest("XFAIL on 2b7f8fb: timeout classified as both down")
-        self.assertNotEqual(actual, health(state="Down"))
+        self.assertEqual(health(state="timeout"), "1 0 0")
+
+    def test_incomplete_sample_is_not_all_down(self):
+        self.assertNotEqual(health(state="partial"), "1 0 2")
 
     def test_bare_host_route(self):
-        self.require(health(prefix="192.0.2.10"), "1 1 1", "0 1 1", "bare /32 missed")
+        self.assertEqual(health(prefix="192.0.2.10"), "1 1 1")
+
+    def test_route_match_is_exact(self):
+        self.assertEqual(health(prefix="1192.0.2.10/32"), "0 1 1")
+        self.assertEqual(health(prefix="192.0.2.10/31"), "0 1 1")
 
     def test_reload_master(self):
-        self.assertEqual(reload("MASTER"), "apply")
+        self.assertEqual(reload("MASTER", configured="BACKUP"), "bird setup\napply")
 
     def test_reload_backup(self):
-        self.require(reload("BACKUP"), "standby", "apply", "reload selects MASTER")
+        self.assertEqual(reload("BACKUP"), "bird setup")
+
+    def test_reload_conflicting_role(self):
+        self.assertEqual(reload("BOTH"), "refused")
+        self.assertEqual(reload("NONE"), "refused")
+
+    def test_reload_role_changed_during_bird(self):
+        self.assertEqual(reload("MASTER", new_role="BACKUP"), "bird setup\nrefused")
 
     def test_intra_rules(self):
         batch = rules("yes")
@@ -120,7 +142,10 @@ class Decisions(unittest.TestCase):
         self.assertIn("via 169.254.99.1 dev gre-intra table 200", batch)
 
     def test_missing_intra_fence(self):
-        self.require(rules("no").count("pref 2005 "), 2, 0, "missing intra removes both fences")
+        count = rules("no").count("pref 2005 ")
+        if count == 0 and os.environ.get("HA_STRICT") != "1":
+            self.skipTest("XFAIL on 2b7f8fb: missing intra removes both fences")
+        self.assertEqual(count, 2)
 
 
 if __name__ == "__main__":

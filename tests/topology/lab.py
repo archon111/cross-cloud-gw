@@ -1,8 +1,10 @@
 """Disposable six-node Linux dataplane lab. Run only on a fresh CI runner."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
+import re
 import subprocess as sp
 import tempfile
 import time
@@ -253,13 +255,16 @@ vrrp_instance VI_GRE {{
         if failed:
             raise AssertionError(f"client pairs with packet loss {phase}: {failed}")
 
+    def bfd_states(self, node):
+        return {row[1]: row[2] for line in self.sessions(node).splitlines()
+                if len(row := line.split()) >= 3 and row[1].startswith("gre")}
+
     def converged(self, blocked=()):
         self.check_services()
         for node in GWS:
             if self.master(node) != node.endswith("1"):
                 return False
-            states = {row[1]: row[2] for line in self.sessions(node).splitlines()
-                      if len(row := line.split()) >= 3 and row[1].startswith("gre")}
+            states = self.bfd_states(node)
             expected = {"gre" + (y if x == node else x): "Down" if (x, y) in blocked else "Up"
                         for x, y, _, _ in LINKS if node in (x, y)}
             if states != expected or addr(other(node[0])) not in self.route(node):
@@ -344,11 +349,87 @@ vrrp_instance VI_GRE {{
         if reply > 5:
             raise AssertionError("client recovery exceeded five seconds in the lab")
 
+    def check_routes(self, direct):
+        for node, target in (("x1", "grey"), ("y1", "grex")):
+            wanted = target + ("1" if direct else "2")
+            for host in ((10, 11) if self.scenario == "late-prefix" else (10,)):
+                dest = addr(other(node[0]), host)
+                rows = [r for r in self.route(node).splitlines()
+                        if r.split()[0].split("/")[0] == dest]
+                if len(rows) != 1 or self.decision(node, host) != wanted:
+                    raise AssertionError(f"{node} {dest} expected one route via {wanted}: {rows}")
+
+    def replies(self, side):
+        text = (self.log / f"{side}-continuous.log").read_text()
+        return [(float(ts), int(seq)) for ts, seq in
+                re.findall(r"^\[(\d+\.\d+)\] \d+ bytes from .*?icmp_seq=(\d+) ", text, re.M)]
+
+    def cut_direct(self, trial):
+        # Sample both clients continuously. A reply already in flight when the
+        # DROP rules are inserted must never count as recovery.
+        self.check_routes(direct=True)
+        before = self.verify_handoff()
+        for side in ("x", "y"):
+            wait_for(f"{side} steady probes", lambda: len(self.replies(side)) >= 5 and
+                     time.time() - self.replies(side)[-1][0] < 0.1, 4)
+        epoch = time.time()
+        start = time.monotonic()
+        self.block("x1", "y1", True)
+        injected = time.time()
+        bfd, fib = {}, {}
+        while time.monotonic() - start < 8:
+            for node, dev in (("x1", "grey"), ("y1", "grex")):
+                if node not in bfd and self.bfd_states(node) == {dev+"1": "Down", dev+"2": "Up"}:
+                    bfd[node] = time.monotonic() - start
+                if node not in fib and self.decision(node) == dev + "2":
+                    fib[node] = time.monotonic() - start
+            if len(bfd) == len(fib) == 2:
+                break
+            time.sleep(0.01)
+        self.record("FIB after loss", trial=trial, selected={g: self.decision(g) for g in ("x1", "y1")},
+                    bird=self.bird_routes(), routes={g: self.route(g) for g in ("x1", "y1")},
+                    bfd_s=bfd, fib_s=fib)
+        if len(bfd) != 2 or len(fib) != 2:
+            raise AssertionError("BFD or kernel failover missing after 8 seconds")
+        self.check_routes(direct=False)
+        if not self.converged((("x1", "y1"),)):
+            raise AssertionError("unexpected role or BFD session change")
+        first, lost = {}, {}
+        for side in ("x", "y"):
+            # Confirm sustained replies, but date recovery at the first one.
+            def steady():
+                rx = [seq for ts, seq in self.replies(side) if ts > injected]
+                return len(rx) >= 5 and rx[-1] - rx[-5] == 4
+
+            wait_for(f"{side} replies over alternate", steady, 6)
+            packets = self.replies(side)
+            prev = [p for p in packets if p[0] <= injected][-1]
+            restored = [p for p in packets if p[0] > injected]
+            first[side] = round(restored[0][0] - epoch, 4)
+            lost[side] = restored[0][1] - prev[1] - 1
+            if restored[-1][1] - restored[0][1] + 1 != len(restored):
+                raise AssertionError(f"{side}: gaps after first reply")
+        after = self.verify_handoff()
+        if not all(after[g] > before[g] for g in before):
+            raise AssertionError("alternate did not traverse both gre-intra links")
+        self.record("GRE recovery", trial=trial, bfd_both_s=round(max(bfd.values()), 4),
+                    fib_both_s=round(max(fib.values()), 4), clients_s=first,
+                    recovery_s=max(first.values()), lost=lost,
+                    injection_s=round(injected - epoch, 4))
+        if max(first.values()) > 5:
+            raise AssertionError("both clients must recover within five seconds")
+
+    def restore_direct(self):
+        self.block("x1", "y1", False)
+        wait_for("four links restored", self.converged)
+        wait_for("both direct routes restored", lambda: self.decision("x1") == "grey1"
+                 and self.decision("y1") == "grex1")
+        self.check_routes(direct=True)
+
     def exercise(self):
         self.build()
         direct = self.scenario != "alternate-first"
-        no_direct = (("x1", "y1"),)
-        blocked = (("x1", "y2"), ("x2", "y1")) if direct else no_direct
+        blocked = (("x1", "y2"), ("x2", "y1")) if direct else (("x1", "y1"),)
         wait_for("initial BFD/VRRP", lambda: self.converged(blocked), 20)
         for node in GWS:
             self.apply_role(node)
@@ -370,26 +451,18 @@ vrrp_instance VI_GRE {{
             self.record("four links up", routes={g: self.route(g) for g in GWS},
                         bird=self.bird_routes(),
                         selected={g: self.decision(g) for g in ("x1", "y1")})
-            start = time.monotonic()
-            self.block("x1", "y1", True)
-            wait_for("both BFD peers down", lambda: self.converged(no_direct))
-            self.record("BFD down", observed_s=round(time.monotonic() - start, 3),
-                        sessions={g: self.sessions(g) for g in ("x1", "y1")})
-            while time.monotonic() - start < 8:
-                if self.decision("x1") == "grey2" and self.decision("y1") == "grex2":
-                    break
-                time.sleep(0.1)
-            elapsed = round(time.monotonic() - start, 3)
-            selected = {g: self.decision(g) for g in ("x1", "y1")}
-            self.record("FIB after loss", selected=selected, observed_s=elapsed, bird=self.bird_routes(),
-                        routes={g: self.route(g) for g in selected})
+            for side in ("x", "y"):
+                self.service(side, "continuous", "stdbuf", "-oL", "ping", "-n", "-D",
+                             "-i", "0.02", "-I", addr(side), addr(other(side)))
+            repeats = 10 if self.scenario == "direct-first" else 1
+            for trial in range(1, repeats + 1):
+                if trial > 1:
+                    self.restore_direct()
+                    # Vary the cut relative to the 300 ms BFD transmit period.
+                    time.sleep(0.4 + (trial * 0.079) % 0.3)
+                self.cut_direct(trial)
             if self.scenario == "late-prefix":
                 self.compare_clients("after loss")
-            if selected != {"x1": "grey2", "y1": "grex2"}:
-                self.record("reachability with stale routes", ping={
-                    s: self.ns(s, "ping", "-q", "-c", "3", "-i", "0.2", "-W", "1",
-                               addr(other(s)), check=False) for s in ("x", "y")})
-                raise AssertionError("FIB did not switch to the live tunnels")
         before = self.verify_handoff()
         self.ping("x")
         self.ping("y")
@@ -400,8 +473,7 @@ vrrp_instance VI_GRE {{
             raise AssertionError("unexpected VRRP change")
         self.record("bidirectional handoff, no direct standby delivery",
                     intra_before=before, intra_after=after)
-        self.block("x1", "y1", False)
-        wait_for("four links restored", self.converged)
+        self.restore_direct()
         self.ping("x")
         self.record("links restored")
         if not direct:
@@ -457,6 +529,13 @@ def main():
     (OUT / "events.json").write_text(json.dumps(results, indent=2))
     with (OUT / "summary.md").open("w") as out:
         print("### Isolated Linux lab\n", file=out)
+        for version in (2, 3):
+            samples = sorted(r["recovery_s"] for r in results if r["version"] == version
+                             and r["check"] == "GRE recovery")
+            if samples:
+                print(f"VRRPv{version} client recovery (seconds), n={len(samples)}, "
+                      f"min={samples[0]}, p95={samples[math.ceil(.95 * len(samples))-1]}, "
+                      f"max={samples[-1]}\n", file=out)
         for row in results:
             details = " ".join(f"{k}={v}" for k, v in row.items()
                                if k.endswith("_s") or k in ("selected", "intra_after", "all_received"))
