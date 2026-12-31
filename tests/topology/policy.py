@@ -1,5 +1,6 @@
 """Exercise generated Keepalived configs and gateway scripts without host systemd."""
 import shutil
+import signal
 import time
 
 from lab import GWS, LINKS, SRC, Lab, addr, other, wait_for
@@ -48,6 +49,7 @@ case $1 in
         esac ;;
     stop) exit 0 ;;
     start)
+        export GW_ROLE_NOTIFICATION=yes
         echo "$(date +%s.%N) $2" >> "$d/events"
         case $2 in
             *master.service) exec "$d/bin/cross-cloud-gw" --apply ;;
@@ -137,6 +139,30 @@ esac
                 return rows[i][0]
         raise AssertionError("no stable replies")
 
+    def stale_and_total_loss(self):
+        watcher = self.services["x2", "health"]
+        watcher.send_signal(signal.SIGSTOP)
+        try:
+            wait_for("stale standby excluded", lambda: self.file("x2", "role") == "fault", 6)
+            self.hold("x1", 1)
+        finally:
+            watcher.send_signal(signal.SIGCONT)
+        wait_for("fresh standby eligible again", lambda: self.file("x2", "role") == "backup", 7)
+        self.record("stale standby blocked and requalified after fresh sample")
+        for x, y, _, _ in LINKS:
+            self.block(x, y, True)
+        wait_for("simultaneous loss", lambda: all("paths=0/" in self.file(g, "decision") for g in GWS))
+        self.hold("x1", 4.5)
+        if not self.owner("y1"):
+            raise AssertionError("Y1 lost proxy ownership during all-link loss")
+        for x, y, _, _ in LINKS:
+            self.block(x, y, False)
+        wait_for("all restored", lambda: all("paths=2/2 ready=1" in self.file(g, "decision")
+                                             for g in GWS))
+        self.ping("x")
+        self.ping("y")
+        self.record("simultaneous loss of all four paths retained both owners")
+
     def exercise(self):
         self.build()
         wait_for("initial proxy owners", lambda: self.owner("x1") and self.owner("y1"), 18)
@@ -146,6 +172,8 @@ esac
         mode = self.scenario.split("-", 1)[1]
         if mode == "manual":
             self.standby_fence()
+        if mode == "immediate":
+            self.stale_and_total_loss()
         for _ in range(3):
             for y in ("y1", "y2"):
                 self.block("x1", y, True)

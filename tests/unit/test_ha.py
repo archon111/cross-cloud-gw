@@ -12,8 +12,7 @@ def sequence(rows, mode='delayed', identity='MASTER'):
         HA_PRIORITY=150
         HA_FAILBACK_DELAY_SEC=2
         HA_DOWN_HOLD_MS=600
-        if [[ ! -f src/ha-policy ]]; then echo unavailable; exit; fi
-        source src/ha-policy
+        source src/ha-policy || exit 1
         while read -r t role up ready intra; do
             ha_decide "$t" "$role" "$up" "$ready" "$intra"
             echo "$target"

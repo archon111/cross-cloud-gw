@@ -100,6 +100,12 @@ ha_tick() {
         done
     fi
     ha_now || return 1
+    if (( now_ms - sample_started > 1000 )); then
+        # A watcher resumed after a pause must obtain a new observation.
+        paths=-1
+        ready=0
+        intra=0
+    fi
     ha_decide "$now_ms" "$role" "$paths" "$ready" "$intra"
     delta=-254
     [[ $target == blocked ]] || delta=$((target - HA_PRIORITY))
@@ -116,6 +122,8 @@ ha_tick() {
          *) event="CROSS_CLOUD_OK" ;;
     esac
     line="$event role=$role paths=$paths/${#REMOTE_GWS[@]} ready=$ready intra=$intra priority=$target failback=$HA_FAILBACK_MODE"
+    if (( !intra )); then line+=" WARN INTRA_UNAVAILABLE"; fi
+    if (( paths > 0 && !ready )); then line+=" WARN FORWARDING_NOT_READY"; fi
     if [[ $line != "${last_event:-}" ]]; then
         log "$line"
         ha_write "$HA_RUN/decision" "$line"

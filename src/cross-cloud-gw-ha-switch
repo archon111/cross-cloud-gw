@@ -11,12 +11,10 @@ esac
 case "${1:-}" in
     master)
         systemctl stop "$BACKUP_SERVICE" 2>/dev/null || true
-        systemctl stop "$MASTER_SERVICE" 2>/dev/null || true
         systemctl start "$MASTER_SERVICE"
         ;;
     backup|fault|stop)
         systemctl stop "$MASTER_SERVICE" 2>/dev/null || true
-        systemctl stop "$BACKUP_SERVICE" 2>/dev/null || true
         systemctl start "$BACKUP_SERVICE"
         ;;
     *)

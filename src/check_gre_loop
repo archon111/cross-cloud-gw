@@ -67,6 +67,10 @@ while true; do
         FAIL_COUNT=0
     fi
     any_bfd_up=0
+    if [[ ${ha_policy:-0} == 1 ]]; then
+        ha_now || exit 1
+        sample_started=$now_ms
+    fi
     sample_unknown=0
     ping_any_down=0
     routes_ok=0
